@@ -103,3 +103,81 @@ class TestMessagesRoute(LLMProxyAppTestCase):
         async with req as res:
             self.assertEqual(res.status, 500)
         self.assertListEqual(await self.get_events(), [])
+
+
+class TestThinkingBudgetFill(LLMProxyAppTestCase):
+    """ZCode sends Anthropic-style thinking without the spec-required
+    budget_tokens (accepted by Z.ai endpoints, 400 on vLLM): the proxy
+    must inject a default, never silently change the client's own values.
+    """
+
+    async def _echo(self, body):
+        req = self.client.request("POST", "/v1/messages",
+            headers={"Authorization": "Bearer mytoken"}, json=body)
+        async with req as res:
+            self.assertEqual(res.status, 200)
+            return await res.json()
+
+    async def test_enabled_without_budget_gets_default(self):
+        echoed = await self._echo({"model": "mymodel", "max_tokens": 32000,
+            "thinking": {"type": "enabled"}, "_echo": True,
+            "messages": [{"role": "user", "content": "hi"}]})
+        self.assertEqual(echoed["thinking"],
+            {"type": "enabled", "budget_tokens": 16384})
+
+    async def test_default_clamped_below_max_tokens(self):
+        echoed = await self._echo({"model": "mymodel", "max_tokens": 2048,
+            "thinking": {"type": "enabled"}, "_echo": True,
+            "messages": [{"role": "user", "content": "hi"}]})
+        self.assertEqual(echoed["thinking"]["budget_tokens"], 2047)
+
+    async def test_max_tokens_without_room_for_budget_untouched(self):
+        # 1024 max_tokens cannot fit budget_tokens >= 1024 < max_tokens;
+        # leave the backend's own clear 400 instead of a silent change.
+        echoed = await self._echo({"model": "mymodel", "max_tokens": 1024,
+            "thinking": {"type": "enabled"}, "_echo": True,
+            "messages": [{"role": "user", "content": "hi"}]})
+        self.assertNotIn("budget_tokens", echoed["thinking"])
+
+
+    async def test_fill_runs_after_enforced_budget_clamp(self):
+        # An enforce contract clamps/defaults max_tokens AFTER body transforms;
+        # the fill must run post-budget or the proxy itself would emit
+        # budget_tokens >= max_tokens and recreate the 400 it removes.
+        self.app["config"]["budget"] = {"enabled": True}
+        self.app["config"]["backends"]["mymodel"]["output_budget"] = {
+            "mode": "enforce", "ceiling": 8192, "clamp": True,
+            "apply_default": True, "default_max_tokens": 4096}
+        echoed = await self._echo({"model": "mymodel", "max_tokens": 32000,
+            "thinking": {"type": "enabled"}, "_echo": True,
+            "messages": [{"role": "user", "content": "hi"}]})
+        self.assertEqual(echoed["max_tokens"], 8192)
+        self.assertEqual(echoed["thinking"]["budget_tokens"], 8191)
+
+    async def test_fill_uses_defaulted_max_tokens(self):
+        # No client max_tokens: the enforce contract defaults it, and the
+        # fill must clamp to that default, not to the raw absent value.
+        self.app["config"]["budget"] = {"enabled": True}
+        self.app["config"]["backends"]["mymodel"]["output_budget"] = {
+            "mode": "enforce", "apply_default": True,
+            "default_max_tokens": 4096}
+        echoed = await self._echo({"model": "mymodel",
+            "thinking": {"type": "enabled"}, "_echo": True,
+            "messages": [{"role": "user", "content": "hi"}]})
+        self.assertEqual(echoed["max_tokens"], 4096)
+        self.assertEqual(echoed["thinking"]["budget_tokens"], 4095)
+
+    async def test_client_budget_untouched(self):
+        echoed = await self._echo({"model": "mymodel", "max_tokens": 32000,
+            "thinking": {"type": "enabled", "budget_tokens": 4096},
+            "_echo": True,
+            "messages": [{"role": "user", "content": "hi"}]})
+        self.assertEqual(echoed["thinking"]["budget_tokens"], 4096)
+
+    async def test_disabled_and_adaptive_untouched(self):
+        for thinking in ({"type": "disabled"}, {"type": "adaptive"}):
+            with self.subTest(thinking=thinking):
+                echoed = await self._echo({"model": "mymodel",
+                    "max_tokens": 32000, "thinking": thinking, "_echo": True,
+                    "messages": [{"role": "user", "content": "hi"}]})
+                self.assertEqual(echoed["thinking"], thinking)

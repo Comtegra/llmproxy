@@ -147,6 +147,11 @@ async def _sse(req, events):
 
 async def messages(req):
     b = await req.json()
+    if b.get("_echo"):
+        # Echo the (proxy-transformed) request body so route tests can
+        # assert on what was actually forwarded; usage keeps billing valid.
+        return aiohttp.web.json_response({**b,
+            "usage": {"input_tokens": 3, "output_tokens": 5}})
     if b["model"] != "mymodel":
         raise aiohttp.web_exceptions.HTTPBadRequest(body="bad model")
 

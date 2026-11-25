@@ -31,6 +31,36 @@ def _input_tokens(usage):
         + (usage.get("cache_creation_input_tokens") or 0)
         + (usage.get("cache_read_input_tokens") or 0))
 
+# Z.ai-style clients (ZCode) send {"type": "enabled"} without budget_tokens,
+# which their own endpoints accept but the Anthropic spec -- and vLLM serving
+# /v1/messages -- reject with 400 (budget_tokens required, >= 1024, and
+# strictly below max_tokens). Inject a default instead of failing their turn.
+DEFAULT_THINKING_BUDGET_TOKENS = 16384
+
+
+def _fill_thinking_budget(b_body):
+    """Set a default thinking budget_tokens, keeping the client's own value.
+
+    Clamped below max_tokens so the backend still accepts the request; left
+    untouched when max_tokens cannot fit the 1024-token minimum, so the
+    backend returns its own clear 400 rather than a silent thinking change.
+    A client-supplied budget_tokens is never rewritten, even when an enforce
+    contract later clamps max_tokens below it (the backend rejects that
+    itself, mirroring the spec's "client values are authoritative").
+    """
+    thinking = b_body.get("thinking")
+    if not isinstance(thinking, dict) or thinking.get("type") != "enabled":
+        return
+    if thinking.get("budget_tokens") is not None:
+        return
+    b = DEFAULT_THINKING_BUDGET_TOKENS
+    max_tokens = b_body.get("max_tokens")
+    if type(max_tokens) is int and b >= max_tokens:
+        if max_tokens <= 1024:  # need budget >= 1024 and < max_tokens
+            return
+        b = max_tokens - 1
+    thinking["budget_tokens"] = b
+
 
 class _MessagesStreamUsage:
     """on_chunk accumulator for Anthropic streams: input from `message_start`,
@@ -75,7 +105,10 @@ async def messages(f_req):
 
     user = await auth.require_auth(f_req)
 
-    async with proxy.request(f_req, user=user,
+    # Post-budget: an enforce contract may clamp or default max_tokens, and
+    # budget_tokens must stay below the final value.
+    async with proxy.request(f_req,
+            post_budget_transform=_fill_thinking_budget, user=user,
             backend_type="chat") as (b_res, b_name, b_cfg):
         app.logger.debug("Backend request completed")
 

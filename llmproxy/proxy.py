@@ -110,7 +110,7 @@ async def _read_body(f_req):
 # Backend related variables are prefixed with b_.
 @contextlib.asynccontextmanager
 async def request(f_req, body_transform=None, user=None, path=None, *,
-        backend_type, backend_body_transform=None):
+        backend_type, backend_body_transform=None, post_budget_transform=None):
     """Forward a client request to the backend selected by ``model``.
 
     ``backend_type`` is the backend type (or tuple of allowed types) the calling
@@ -121,6 +121,10 @@ async def request(f_req, body_transform=None, user=None, path=None, *,
     frontend path is preserved (vLLM / whisper). File conversion rewrites to
     the marker microservice's ``/api/v1/marker`` instead.
     A callable receives the selected backend config, for adapter-specific paths.
+
+    ``post_budget_transform`` runs after the budget contract, so it sees the
+    max output tokens the contract may have clamped or defaulted (used by
+    /v1/messages to fill thinking.budget_tokens against the final max_tokens).
     """
     app = f_req.app
 
@@ -184,6 +188,9 @@ async def request(f_req, body_transform=None, user=None, path=None, *,
         budget.prepare(f_req, b_cfg, b_body)
     except budget.BudgetError as e:
         raise errors.bad_request(f_req, str(e)) from e
+
+    if post_budget_transform is not None:
+        post_budget_transform(b_body)
 
     if f_req.content_type == "application/json":
         b_body = json.dumps(b_body)
