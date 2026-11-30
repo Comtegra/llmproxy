@@ -450,6 +450,9 @@ def create_app():
     app["marker_control"] = {}
     app["ws_control"] = {}
     app["ws_records"] = []
+    app["web_calls"] = []
+    app["web_jobs"] = {}
+    app["web_control"] = {}
     app.add_routes([
         aiohttp.web.post("/v1/systemone", decision),
         aiohttp.web.get("/health", health),
@@ -466,8 +469,67 @@ def create_app():
         aiohttp.web.post("/api/v1/marker", marker),
         aiohttp.web.get("/api/v1/marker/{request_id}", marker_poll),
         aiohttp.web.post("/api/v1/marker/{request_id}/claim", marker_claim),
+        # firecrawl-gateway: per-owner crawl jobs and X-Billable-* headers.
+        aiohttp.web.post("/v2/{op:scrape|search|map}", web_sync),
+        aiohttp.web.post("/v2/crawl", web_crawl_start),
+        aiohttp.web.get("/v2/crawl/{id}", web_crawl_job),
+        aiohttp.web.get("/v2/crawl/{id}/errors", web_crawl_job),
+        aiohttp.web.delete("/v2/crawl/{id}", web_crawl_job),
     ])
     return app
+
+
+WEB_JOB = "01a22cf1-0000-7000-8000-000000000001"
+
+
+async def web_sync(req):
+    body = await req.json()
+    req.app["web_calls"].append((req.method, req.path_qs, body, dict(req.headers)))
+    control = req.app["web_control"]
+    if (status := control.get("status")) is not None:
+        return aiohttp.web.json_response({"success": False, "error": "boom"},
+            status=status)
+    op = req.match_info["op"]
+    if op == "scrape":
+        return aiohttp.web.json_response(
+            {"success": True, "data": {"markdown": "# page"}},
+            headers={"X-Billable-Pages": control.get("pages", "1")})
+    if op == "search":
+        return aiohttp.web.json_response(
+            {"success": True, "data": {"web": [{"url": "https://a.example"}]}},
+            headers={"X-Billable-Queries": "1", "X-Billable-Pages": "2"})
+    return aiohttp.web.json_response(
+        {"success": True, "links": [{"url": "https://a.example"}]},
+        headers={"X-Billable-Queries": "1"})
+
+
+async def web_crawl_start(req):
+    body = await req.json()
+    req.app["web_calls"].append((req.method, req.path_qs, body, dict(req.headers)))
+    req.app["web_jobs"][WEB_JOB] = {"owner": req.headers["X-Owner-Id"],
+        "status": "scraping", "billed": False}
+    base = "http://%s" % req.host
+    return aiohttp.web.json_response({"success": True, "id": WEB_JOB,
+        "url": "%s/v2/crawl/%s" % (base, WEB_JOB)})
+
+
+async def web_crawl_job(req):
+    req.app["web_calls"].append((req.method, req.path_qs, None, dict(req.headers)))
+    job = req.app["web_jobs"].get(req.match_info["id"])
+    if job is None or job["owner"] != req.headers.get("X-Owner-Id"):
+        return aiohttp.web.json_response(
+            {"success": False, "error": "Job not found"}, status=404)
+    if req.method == "DELETE":
+        return aiohttp.web.json_response({"status": "cancelled"})
+    data = {"success": True, "status": job["status"], "completed": 3,
+        "total": 3, "data": [{"markdown": "# p"}],
+        "next": "http://%s/v2/crawl/%s?skip=1" % (req.host, WEB_JOB)}
+    headers = {}
+    if (job["status"] == "completed" and not req.path.endswith("/errors")
+            and not job["billed"]):
+        job["billed"] = True
+        headers["X-Billable-Pages"] = "3"
+    return aiohttp.web.json_response(data, headers=headers)
 
 
 async def decision(req):

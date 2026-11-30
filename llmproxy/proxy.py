@@ -110,7 +110,8 @@ async def _read_body(f_req):
 # Backend related variables are prefixed with b_.
 @contextlib.asynccontextmanager
 async def request(f_req, body_transform=None, user=None, path=None, *,
-        backend_type, backend_body_transform=None, post_budget_transform=None):
+        backend_type, backend_body_transform=None, post_budget_transform=None,
+        default_model=None, backend_headers=None):
     """Forward a client request to the backend selected by ``model``.
 
     ``backend_type`` is the backend type (or tuple of allowed types) the calling
@@ -125,6 +126,10 @@ async def request(f_req, body_transform=None, user=None, path=None, *,
     ``post_budget_transform`` runs after the budget contract, so it sees the
     max output tokens the contract may have clamped or defaulted (used by
     /v1/messages to fill thinking.budget_tokens against the final max_tokens).
+
+    ``default_model`` is used when the body names no model (web endpoints,
+    whose Firecrawl-shaped bodies have none). ``backend_headers`` are added to
+    the backend request.
     """
     app = f_req.app
 
@@ -133,6 +138,8 @@ async def request(f_req, body_transform=None, user=None, path=None, *,
     f_body = await _read_body(f_req)
 
     b_name = f_body.get("model")
+    if b_name is None:
+        b_name = default_model
     # A missing model (absent or null) is a malformed request, as in the
     # OpenAI and Anthropic APIs: 400, not "model None does not exist".
     if b_name is None:
@@ -170,6 +177,8 @@ async def request(f_req, body_transform=None, user=None, path=None, *,
     b_hdrs = {}
     if b_cfg["type"] != "decision" or b_cfg.get("token"):
         b_hdrs["Authorization"] = "Bearer %s" % b_cfg["token"]
+    if backend_headers:
+        b_hdrs.update(backend_headers)
 
     b_body = f_body.copy()
     if (m := b_cfg.get("model")) is not None:
