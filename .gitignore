@@ -6,4 +6,5 @@ __pycache__/
 AGENTS-tmobile.md
 # Dev environment: local config (contains backend tokens), scratch SQLite DB
 dev/
+db.sqlite
 

@@ -13,9 +13,9 @@ import yarl
 
 from . import (
     audio, auth, budget, chat, config, decision_openai, decisions, embeddings,
-    files, messages, metrics, ratelimit, realtime, responses, web,
+    files, health, messages, metrics, ratelimit, realtime, responses, web,
 )
-from .db import get_db, shutdown_all
+from .db import DatabaseError, shutdown_all
 
 
 # Multipart upload routes: exempt from the JSON body cap and allowed to send
@@ -24,13 +24,6 @@ UPLOAD_PATHS = frozenset({
     "/v1/audio/transcriptions",
     "/v1/files/convert",
 })
-
-
-async def check_db(app):
-    db = await get_db(app["config"]["db"]["uri"])
-    await db.close()
-
-    logging.info("Database ready")
 
 
 async def check_backends(app):
@@ -163,6 +156,7 @@ async def create_app(cfg):
             assign_request_id,
             add_request_id_header,
             add_cors_headers,
+            health.require_db,
             close_db,
             limit_request_body,
         ])
@@ -195,6 +189,8 @@ async def create_app(cfg):
         aiohttp.web.delete("/v1/web/crawl/{id}", web.crawl_job),
         aiohttp.web.post("/v1/messages", messages.messages),
         aiohttp.web.post("/v1/responses", responses.responses),
+        # Readiness: 503 while the database is unreachable (see health.py).
+        aiohttp.web.get(health.READYZ_PATH, health.readyz),
     ]
 
     # Prometheus metrics endpoint.  The path is configurable; defaults
@@ -217,8 +213,10 @@ async def create_app(cfg):
     )
 
     app["config"] = cfg
+    app["db_state"] = health.DbState()
 
-    await check_db(app)
+    await health.check_db(app)
+    app.cleanup_ctx.append(health.monitor_ctx)
 
     timeout = aiohttp.ClientTimeout(
         connect=app["config"]["timeout_connect"],
@@ -266,6 +264,9 @@ def main():
         sys.exit(1)
     except config.ConfigError as e:
         logging.critical("Invalid config: %s", e)
+        sys.exit(1)
+    except DatabaseError:
+        # check_db already logged why; exit non-zero so the restart is visible.
         sys.exit(1)
 
     if hasattr(signal, "SIGHUP"):

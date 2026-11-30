@@ -70,6 +70,14 @@ def validate(cfg):
                 raise ConfigError(
                     "provenance.generator must be a non-empty string")
 
+    db = cfg.get("db", {})
+    for key in ("startup_timeout", "health_interval"):
+        if key in db:
+            value = db[key]
+            if (type(value) not in (int, float) or not math.isfinite(value)
+                    or value <= 0):
+                raise ConfigError("db.%s must be a positive number" % key)
+
     _validate_rate_limit(cfg.get("rate_limit", {}), "")
 
     files = cfg.get("files", {})

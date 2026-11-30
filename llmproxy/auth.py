@@ -5,7 +5,7 @@ import time
 
 import aiohttp.web
 
-from . import metrics
+from . import health, metrics
 from .db import DatabaseError, get_db
 
 # Default TTL (seconds) for the in-process auth cache. 0 disables it.
@@ -115,13 +115,16 @@ async def require_auth(req):
 
     # Only on a miss do we need a database connection at all; on the hit path
     # above the request never opens one.
-    db = await get_db(req.app["config"]["db"]["uri"], req)
-
     try:
+        db = await get_db(req.app["config"]["db"]["uri"], req)
         rows = await db.user_list(digest)
     except DatabaseError as e:
-        req.app.logger.critical(e)
-        raise aiohttp.web.GracefulExit() from e
+        # Nothing has been sent to the client and no backend was called, so
+        # rejecting this one request is safe; killing the worker would also
+        # take down every in-flight request on it and, with all replicas
+        # hitting the same outage, the whole proxy.
+        req.app.logger.error("Auth lookup failed, returning 503: %s", e)
+        raise health.unavailable(req) from e
 
     if not rows:
         if ttl > 0:

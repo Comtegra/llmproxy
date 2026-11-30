@@ -83,6 +83,19 @@ path = "/metrics"
 # May be overriden via LLMPROXY_DB_URI environment variable.
 uri = "sqlite://db.sqlite"
 
+# MongoDB clients default to serverSelectionTimeoutMS=5000 (pymongo's own
+# default is 30 s); set serverSelectionTimeoutMS in the URI to override it.
+
+# Seconds to keep retrying the database at startup (exponential backoff,
+# 1 s -> 30 s) before exiting with an error. Keep the Kubernetes startupProbe
+# window (periodSeconds x failureThreshold) LONGER than this.
+#startup_timeout = 300
+
+# Seconds between background database pings (MongoDB only). While a ping
+# fails, /readyz returns 503 and /v1/* requests are rejected with 503 +
+# Retry-After instead of being served unbilled.
+#health_interval = 5
+
 # Backend definitions
 # One backend = one model, selected by the request's `model` field. The backend
 # NAME (e.g. [backends.llama3-8b]) is what clients send as "model" and what
