@@ -19,7 +19,10 @@ It does not make an engine OpenAI compatible by itself.
   validates engine-specific requirements before returning it (Basal additionally
   requires positive input usage). Serializing a result is not text generation.
 - `decisions.py` owns the authenticated HTTP flow, bounded reads, backend error
-  handling, billing and metrics. It bills validated usage once. Invalid requests
+  handling, billing and metrics. It also applies the AI Act Art. 50(2)
+  marking to every successful response of both frontends, as on the other
+  generative endpoints: the `X-AI-Generated` header and a top-level
+  `provenance` object in the JSON body. It bills validated usage once. Invalid requests
   do not reach the backend; invalid responses are not billed.
 
 Adapters raise `ValueError` for invalid client payloads or backend data. Decoder

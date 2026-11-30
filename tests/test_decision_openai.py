@@ -88,7 +88,6 @@ class TestOpenAIDecisions(LLMProxyAppTestCase):
         self.assertEqual(await self.get_events(), [
             {"product": "basal-20-max/a5000/prompt", "quantity": 123},
             {"product": "basal-20-max/a5000/completion", "quantity": 0}])
-        self.assertNotIn("X-AI-Generated", response.headers)
 
     async def test_string_choice_is_not_coerced_to_boolean(self):
         answer = self.control["response"]["answers"]["q1"]

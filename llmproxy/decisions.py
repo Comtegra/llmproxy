@@ -4,7 +4,8 @@ import json
 
 import aiohttp.web
 
-from . import auth, billing, config, decision_adapters, errors, metrics, proxy
+from . import (auth, billing, config, decision_adapters, errors, metrics,
+    provenance, proxy)
 
 
 def _reject_constant(value):
@@ -72,8 +73,13 @@ async def respond(request, user, response, alias, backend, prepared, *, render=N
         metrics.DECISION_ERRORS_TOTAL.labels(alias, reason).inc()
         raise _bad_gateway(request) from exc
     try:
-        frontend = (render(request, alias, result) if render else
-            native_response(raw, data, alias))
+        if render:
+            data, body = render(request, alias, result), None
+        else:
+            data, body = native_response(raw, data, alias)
+        # Built (and marked) before billing commits: a failure here is an
+        # unbilled 502, never a billed request the client sees fail.
+        frontend = marked_response(request, alias, data, body)
     except (ValueError, TypeError, OverflowError, RecursionError) as exc:
         raise _bad_gateway(request) from exc
     await billing.record(request, user, {
@@ -98,18 +104,36 @@ async def respond(request, user, response, alias, backend, prepared, *, render=N
 def native_response(raw, data, alias):
     """The backend's native answer, naming the model by the client's alias.
 
-    The proxy sends the backend its own model id (e.g. a GGUF repository),
-    and the backend echoes it. Clients asked for the alias and match on it,
-    as on /v1/decisions; the id behind the alias may change. Only "model"
-    is replaced: values, key order and non-ASCII text stay as the backend
-    sent them. A wire format without "model" (another adapter's) keeps its
-    exact bytes.
+    Returns ``(data, body)``: ``body`` is the exact upstream bytes when they
+    need no rewrite, else None. The proxy sends the backend its own model id
+    (e.g. a GGUF repository), and the backend echoes it. Clients asked for
+    the alias and match on it, as on /v1/decisions; the id behind the alias
+    may change. Only "model" is replaced: values, key order and non-ASCII
+    text stay as the backend sent them. A wire format without "model"
+    (another adapter's) keeps its exact bytes unless it is marked.
     """
-    if not isinstance(data, dict) or "model" not in data:
-        return aiohttp.web.Response(body=raw, content_type="application/json")
-    return aiohttp.web.Response(content_type="application/json",
-        text=json.dumps(data | {"model": alias}, ensure_ascii=False,
-            separators=(",", ":")))
+    if isinstance(data, dict) and "model" in data:
+        return data | {"model": alias}, None
+    return data, raw
+
+
+def marked_response(request, alias, data, body=None):
+    """The 200 response, with AI Act Art. 50(2) marking at generation.
+
+    As on the other generative endpoints, a JSON object gets a top-level
+    ``provenance`` object (``provenance.mark``) and the ``X-AI-Generated``
+    header; a non-object native body keeps its bytes and gets the header
+    only. ``body`` holds the exact bytes to send unmarked (or None to
+    serialize ``data``), so with marking disabled nothing changes.
+    """
+    cfg = request.app["config"]
+    if isinstance(data, dict):
+        body, hdrs = provenance.mark(cfg, body, data, alias, request["request_id"])
+    else:
+        hdrs = provenance.headers(cfg)
+    if body is None:
+        body = json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    return aiohttp.web.Response(body=body, content_type="application/json", headers=hdrs)
 
 
 # Backend statuses that describe the client's request. The proxy checks only
