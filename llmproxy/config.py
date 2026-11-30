@@ -78,6 +78,22 @@ def validate(cfg):
                     or value <= 0):
                 raise ConfigError("db.%s must be a positive number" % key)
 
+    if "billing_buffer" in cfg:
+        bb = cfg["billing_buffer"]
+        if type(bb) is not dict:
+            raise ConfigError("billing_buffer must be a table")
+        if type(bb.get("dir")) is not str or not bb["dir"].strip():
+            raise ConfigError("billing_buffer.dir must be a non-empty string")
+        if set(bb) - {"dir", "replay_interval"}:
+            raise ConfigError("billing_buffer contains unknown options: %s" %
+                ", ".join(sorted(set(bb) - {"dir", "replay_interval"})))
+        if "replay_interval" in bb:
+            value = bb["replay_interval"]
+            if (type(value) not in (int, float) or not math.isfinite(value)
+                    or value <= 0):
+                raise ConfigError(
+                    "billing_buffer.replay_interval must be a positive number")
+
     _validate_rate_limit(cfg.get("rate_limit", {}), "")
 
     files = cfg.get("files", {})

@@ -79,6 +79,27 @@ def _billing_document(user, time, resources, request_id):
     }
 
 
+def billing_document_mongo(user, time, resources, request_id):
+    """The billing document exactly as inserted into Mongo, with its _id.
+
+    The _id is assigned here, once, by the client (an ObjectId, the same type
+    the driver would generate itself) so that every later attempt to insert
+    the SAME record -- an in-request retry, or a replay from the billing
+    buffer, possibly by another replica -- is idempotent: a duplicate _id
+    means the record is already stored.
+
+    Decimal resources are converted to their stored BSON form up front (the
+    same conversion DecimalCodec applies on insert) so the document is plain
+    BSON and survives a JSON round trip through the buffer unchanged."""
+    import bson
+
+    doc = _billing_document(user, time, resources, request_id)
+    doc["resources"] = {
+        k: _decimal_to_bson(v) if isinstance(v, decimal.Decimal) else v
+        for k, v in resources.items()}
+    return {"_id": bson.ObjectId(), **doc}
+
+
 async def get_db(uri, req=None):
     if req is not None and "db" in req:
         return req["db"]
@@ -226,16 +247,33 @@ class MongoDatabase:
         raise NotImplementedError("not implemented for MongoDB")
 
     async def billing_record_add(self, user, time, resources, request_id):
+        await self.billing_document_insert(
+            billing_document_mongo(user, time, resources, request_id))
+
+    async def billing_document_insert(self, doc):
+        """Insert a document built by billing_document_mongo(), idempotently.
+
+        Returns True if it was inserted, False if a record with the same _id
+        already exists (an earlier attempt reached the server, or another
+        replica replayed it first). Only needs the insert action, which is
+        all the llmproxy Mongo role grants."""
         import pymongo.errors
 
         col = self.db["cgc"].get_collection("billing_record",
             codec_options=self.copt)
 
         try:
-            await col.insert_one(
-                _billing_document(user, time, resources, request_id))
+            await col.insert_one(doc)
+        except pymongo.errors.DuplicateKeyError as e:
+            # Only a duplicate _id means "already stored"; any other unique
+            # index violation is a real error and must not be swallowed.
+            key = (e.details or {}).get("keyPattern") or {}
+            if "_id" in key or "_id_" in str(e):
+                return False
+            raise DatabaseError(e) from e
         except pymongo.errors.PyMongoError as e:
             raise DatabaseError(e) from e
+        return True
 
 
 class SqliteDatabase:

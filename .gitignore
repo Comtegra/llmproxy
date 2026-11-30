@@ -7,4 +7,6 @@ AGENTS-tmobile.md
 # Dev environment: local config (contains backend tokens), scratch SQLite DB
 dev/
 db.sqlite
+e2e.toml
+e2e.sqlite
 
