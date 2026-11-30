@@ -3,7 +3,22 @@ import json
 
 import aiohttp
 
-from . import auth, billing, metrics, proxy
+from . import auth, billing, errors, metrics, proxy
+
+
+def _is_empty(value):
+    return value is None or value == "" or value == []
+
+
+def require_input(f_req, body):
+    inputs = body.get("input")
+    if inputs is None:
+        raise errors.bad_request(f_req,
+            "Missing required parameter: 'input'.", param="input")
+    if _is_empty(inputs) or (isinstance(inputs, list)
+            and any(_is_empty(item) for item in inputs)):
+        raise errors.bad_request(f_req,
+            "'input' must not be empty.", param="input")
 
 
 # Frontend related variables are prefixed with f_.
@@ -13,8 +28,9 @@ async def embeddings(f_req):
 
     user = await auth.require_auth(f_req)
 
-    async with proxy.request(f_req, user=user,
-            backend_type="embedding") as (b_res, b_name, b_cfg):
+    async with proxy.request(f_req, user=user, backend_type="embedding",
+            body_transform=lambda body: require_input(f_req, body)) as (
+                b_res, b_name, b_cfg):
         app.logger.debug("Backend request completed")
 
         await proxy.check_response(app, b_name, b_res,

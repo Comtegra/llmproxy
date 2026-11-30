@@ -350,6 +350,43 @@ class TestChat(LLMProxyAppTestCase):
             {"product": "myembedding/none/embedding", "quantity": 7},
         ])
 
+    async def _embeddings(self, body):
+        req = self.client.request("POST", "/v1/embeddings",
+            headers={"Authorization": "Bearer mytoken"},
+            json={"model": "myembedding", **body})
+        async with req as res:
+            return res.status, res.content_type, await res.read()
+
+    async def test_embeddings_empty_input_rejected_before_backend(self):
+        seen = len(self.backend.app["paths"])
+        for value in ("", [], [""], ["ok", ""], [[]], [None]):
+            with self.subTest(input=value):
+                status, content_type, body = await self._embeddings({"input": value})
+                self.assertEqual(status, 400)
+                self.assertEqual(content_type, "application/json")
+                error = json.loads(body)["error"]
+                self.assertEqual(error["type"], "invalid_request_error")
+                self.assertEqual(error["param"], "input")
+
+        status, _, body = await self._embeddings({})
+        self.assertEqual(status, 400)
+        self.assertIn("'input'", json.loads(body)["error"]["message"])
+
+        self.assertEqual(self.backend.app["paths"][seen:], [])
+        self.assertListEqual(await self.get_events(), [])
+
+    async def test_embeddings_llama_too_large_mapped_to_422(self):
+        status, _, body = await self._embeddings(
+            {"input": "hello", "_trigger_error": "llama_too_large"})
+        self.assertEqual(status, 422)
+        self.assertEqual(json.loads(body)["error"]["code"], "context_length_exceeded")
+        self.assertListEqual(await self.get_events(), [])
+
+    async def test_embeddings_generic_backend_500_stays_502(self):
+        status, _, _ = await self._embeddings({"input": "hello", "_trigger_error": 500})
+        self.assertEqual(status, 502)
+        self.assertListEqual(await self.get_events(), [])
+
     async def test_audio_transcription_billing(self):
         form = aiohttp.FormData()
         form.add_field("model", "mywhisper")

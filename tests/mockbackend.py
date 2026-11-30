@@ -98,6 +98,14 @@ async def embeddings(req):
     b = await req.json()
     if b["model"] != "mymodel":
         raise aiohttp.web_exceptions.HTTPBadRequest(body="bad model")
+    if b.get("_trigger_error") == "llama_too_large":
+        return aiohttp.web.json_response({"error": {"code": 500,
+            "message": "input (8210 tokens) is too large to process. "
+                "increase the physical batch size (current batch size: 8192)",
+            "type": "server_error"}}, status=500)
+    if b.get("_trigger_error") == 500:
+        return aiohttp.web.json_response(
+            {"error": {"message": "Internal server error"}}, status=500)
 
     return aiohttp.web.json_response({
         "object": "list",
