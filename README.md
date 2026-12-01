@@ -237,8 +237,8 @@ changes:
 
 | Proxy | Gateway | Billed |
 |---|---|---|
-| `POST /v1/web/scrape` | `POST /v2/scrape` | 1 `web_page` |
-| `POST /v1/web/search` | `POST /v2/search` | 1 `web_query`, plus 1 `web_page` per result scraped via `scrapeOptions` |
+| `POST /v1/web/scrape` | `POST /v2/scrape` | 1 `web_page` if the page was fetched |
+| `POST /v1/web/search` | `POST /v2/search` | 1 `web_query`, plus 1 `web_page` per result fetched via `scrapeOptions` |
 | `POST /v1/web/map` | `POST /v2/map` | 1 `web_query` |
 | `POST /v1/web/crawl` | `POST /v2/crawl` | nothing (starts a job) |
 | `GET /v1/web/crawl/{id}` | `GET /v2/crawl/{id}` | `completed` pages, on the first pickup of a completed crawl only |
@@ -264,6 +264,14 @@ it bills what the gateway reports in `X-Billable-Pages` and
 billed. Crawl status polls share the per-key `[files] max_polls_in_flight`
 limit with file conversion polls. `url` and `next` links in crawl responses
 point at `/v1/web/crawl/...`.
+
+The gateway decides what is billable: a page that was blocked, missing or
+failed (Firecrawl answers `success: true` with an error status) carries no
+`X-Billable-Pages`. It also answers `400` to a search without a `query` and to
+features that need an LLM inside Firecrawl (the `json` and `summary` formats,
+a crawl `prompt`), whose tokens could not be billed to the caller; clients
+scrape Markdown and process it with `/v1/chat/completions` instead. The proxy
+passes these `400`s through unbilled.
 
 ## Realtime transcription (/v1/realtime)
 
