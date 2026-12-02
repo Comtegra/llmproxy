@@ -101,6 +101,7 @@ class TestBilledResources(unittest.TestCase):
                 requests=0)},
             "vision without usage": {**vision, "vision_usage": None},
             "vision without usage key": vision,
+            "marker without usage key": marker,
             "unknown engine": {**marker, "ocr_engine": "paddle"},
             "engine not a string": {**marker, "ocr_engine": 1},
             "engine null": {**marker, "ocr_engine": None},
@@ -538,6 +539,23 @@ class TestVisionDelivery(VisionTestCase):
         status, _, data = await self.poll(job_id)
         self.assertEqual(status, 200, data)
         self.assertEqual(await self.records(), [TOKENS])
+
+    async def test_missing_vision_usage_key_is_not_delivered(self):
+        # Not the same as null: with read_images the images may have been
+        # read and their tokens not reported.
+        with self.assertLogs(self.app.logger, level="ERROR") as logs:
+            status, _, data = await self.submit(background=None,
+                read_images="true", _usage_absent="1")
+        self.assertEqual(status, 502, data)
+        self.assertIn("without vision_usage", logs.output[-1])
+
+        job_id = await self.queued(read_images="true", _usage_absent="1")
+        with self.assertLogs(self.app.logger, level="ERROR") as logs:
+            status, _, data = await self.poll(job_id)
+        self.assertEqual(status, 502, data)
+        self.assertIn("without vision_usage", logs.output[-1])
+        self.assertEqual(self.backend.app["marker_claims"], [])
+        self.assertEqual(await self.records(), [])
 
     async def test_huge_quantities_are_refused_before_the_claim(self):
         cases = (

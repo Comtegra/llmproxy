@@ -303,12 +303,18 @@ def billed_resources(cfg, product, data, order=None):
         # A file-processor from before vision OCR: marker only, as before.
         if usage is not None:
             raise Unbillable("vision_usage without ocr_engine")
-        if order is not None and order.vision_model is not None:
+        if order is not None and (order.ocr_engine == "vision"
+                or order.read_images):
             raise Unbillable("a vision model was ordered but the backend "
                 "does not report ocr_engine (update the file-processor)")
         engine = "marker"
     elif engine not in OCR_ENGINES:
         raise Unbillable("unknown ocr_engine")
+    elif "vision_usage" not in data:
+        # A backend that reports ocr_engine always sends vision_usage, null
+        # when no vision model ran: a missing key is a broken answer, and
+        # images read without it would go unbilled.
+        raise Unbillable("ocr_engine reported without vision_usage")
 
     resources = {}
     if engine != "vision":
