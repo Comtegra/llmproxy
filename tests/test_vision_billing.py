@@ -677,5 +677,62 @@ class TestVisionDelivery(VisionTestCase):
         self.assertEqual(await self.records(), [])
 
 
+class TestReviewerGaps(VisionTestCase):
+    """Reviewer P3 additions: cases the mutation run left unguarded."""
+
+    async def test_repeated_forged_fields_are_all_dropped(self):
+        # Every copy goes, not just the first: a backend reading the last
+        # copy of page_count must never see one from the client.
+        forged = json.dumps(usage(prompt_tokens=1, completion_tokens=1))
+        fields = [("ocr_engine", "vision"),
+            ("page_count", "1"), ("page_count", "999"),
+            ("vision_usage", forged), ("vision_usage", forged),
+            ("delivery_claimed", "false"), ("delivery_claimed", "true")]
+        for background in ("false", "true"):
+            with self.subTest(background=background):
+                status, data = await self.submit_fields(fields, background)
+                self.assertIn(status, (200, 202), data)
+                self.assertFalse({"vision_usage", "page_count",
+                    "delivery_claimed"} & set(self.last_form()))
+
+    async def test_read_images_bool_spellings_like_background(self):
+        # Same convention as `background`: case does not matter.
+        for value, sent in (("TRUE", "true"), ("True", "true"),
+                ("FALSE", "false"), ("False", "false"), ("0", "false")):
+            with self.subTest(value=value):
+                status, _, data = await self.submit(background=None,
+                    read_images=value, _pages="2")
+                self.assertEqual(status, 200, data)
+                self.assertEqual(self.last_form()["read_images"], sent)
+        self.assertEqual(await self.records(),
+            [{PRODUCT: 2, **TOKENS}] * 2 + [{PRODUCT: 2}] * 3)
+
+    def assertManualBillingLine(self, line):
+        # What a person needs to bill the work by hand, and no secrets.
+        for part in ("page_count=4", "'model': 'myvision'",
+                "'prompt_tokens': 1200", "'completion_tokens': 300",
+                "'unmetered_requests': 1", "ocr_engine='marker'",
+                "api_key_id=myuser"):
+            self.assertIn(part, line)
+        for secret in ("mytoken", "mybackendtoken", "hello"):
+            self.assertNotIn(secret, line.replace("api_key_id", ""))
+
+    async def test_refusal_log_carries_the_quantities(self):
+        raw = json.dumps(usage(unmetered_requests=1))
+        with self.assertLogs(self.app.logger, level="ERROR") as logs:
+            status, _, _ = await self.submit(background=None,
+                read_images="true", _pages="4", _usage_raw=raw)
+        self.assertEqual(status, 502)
+        self.assertManualBillingLine(logs.output[-1])
+
+        job_id = await self.queued(read_images="true", _pages="4",
+            _usage_raw=raw)
+        with self.assertLogs(self.app.logger, level="ERROR") as logs:
+            status, _, _ = await self.poll(job_id)
+        self.assertEqual(status, 502)
+        self.assertManualBillingLine(logs.output[-1])
+        self.assertEqual(await self.records(), [])
+
+
 if __name__ == "__main__":
     unittest.main()
