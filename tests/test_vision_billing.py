@@ -3,13 +3,15 @@ the one billing record per delivered result (conversion pages and/or the
 vision model's chat tokens, from the backend's answer only)."""
 
 import json
+import logging
 import unittest
 from unittest import mock
 
 import aiohttp
+import aiohttp.web
 
 from llmproxy import billing, conversion_id, files
-from llmproxy.db import get_db
+from llmproxy.db import DatabaseError, get_db
 
 from . import mockbackend
 from .test_conversion import ConversionTestCase
@@ -181,6 +183,30 @@ class TestBilledResources(unittest.TestCase):
                     order("vision", model="myvision"))):
             with self.subTest(name):
                 self.assertUnbillable(data, o)
+
+
+class TestBillFailure(unittest.IsolatedAsyncioTestCase):
+    async def test_database_error_after_the_claim_logs_what_to_bill(self):
+        logger = logging.getLogger("test.vision.bill")
+        app = type("App", (dict,), {"logger": logger})(
+            config={"db": {"uri": "unused"}})
+        req = type("Request", (dict,), {"app": app})(request_id="req-1")
+        db = mock.Mock(billing_record_add=mock.AsyncMock(
+            side_effect=DatabaseError("synthetic")))
+        resources = {PRODUCT: 4, **TOKENS}
+
+        with mock.patch("llmproxy.billing.get_db",
+                    mock.AsyncMock(return_value=db)), \
+                self.assertLogs(logger, level="CRITICAL") as logs, \
+                self.assertRaises(aiohttp.web.GracefulExit):
+            await files._bill(req, {"id": "key-1"}, "mymarker", PRODUCT,
+                resources, "fc_job", "0123abcd" * 4)
+
+        line = next(line for line in logs.output if "bill by hand" in line)
+        for part in ("api_key_id=key-1", "request_id=req-1", "id=fc_job",
+                "backend_request_id=%s" % ("0123abcd" * 4),
+                "'myvision/gpu1/prompt': 1200", "'%s': 4" % PRODUCT):
+            self.assertIn(part, line)
 
 
 class VisionTestCase(ConversionTestCase):
@@ -543,6 +569,26 @@ class TestVisionDelivery(VisionTestCase):
                 self.assertEqual(len(await self.records()), 1)
                 await self.clear_records()
                 self.backend.app["marker_claims"].clear()
+
+    async def test_billing_failure_after_the_claim_logs_what_to_bill(self):
+        job_id = await self.queued(read_images="true", _pages="4")
+        rid = conversion_id.parse(job_id).request_id
+
+        with mock.patch("llmproxy.billing.record",
+                    mock.AsyncMock(side_effect=RuntimeError("synthetic"))), \
+                self.assertLogs(self.app.logger, level="CRITICAL") as logs, \
+                self.assertLogs("aiohttp.server", level="ERROR"):
+            status, _, data = await self.poll(job_id)
+
+        self.assertEqual(status, 500)
+        self.assertNotIn("hello", str(data))
+        self.assertEqual(len(self.backend.app["marker_claims"]), 1)
+        line = next(line for line in logs.output if "bill by hand" in line)
+        for part in ("RuntimeError", "api_key_id=myuser", "request_id=",
+                "id=%s" % job_id, "backend_request_id=%s" % rid,
+                "'%s': 4" % PRODUCT, "'myvision/gpu1/prompt': 1200",
+                "'myvision/gpu1/completion': 300"):
+            self.assertIn(part, line)
 
     async def test_poll_checks_the_allowlist_at_delivery(self):
         job_id = await self.queued(ocr_engine="vision", vision_model="mymodel")

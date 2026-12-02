@@ -352,8 +352,24 @@ def _refuse(f_req, user, b_name, reason, data, log_id=None, log_rid=None):
             "billed")
 
 
-async def _bill(f_req, user, b_name, product, resources):
-    await billing.record(f_req, user, resources)
+async def _bill(f_req, user, b_name, product, resources, job_id=None,
+        b_request_id=None):
+    """Write the one billing record of a delivered result.
+
+    On a poll the delivery claim is already spent when this runs: if the
+    record cannot be written, no later pickup bills the result. The ids and
+    quantities are logged in full for billing by hand before the error goes
+    on (a DatabaseError still ends the worker, as everywhere).
+    """
+    try:
+        await billing.record(f_req, user, resources)
+    except BaseException as e:
+        f_req.app.logger.critical(
+            "Billing record not written, bill by hand (%s): id=%s model=%s "
+            "backend_request_id=%s resources=%s api_key_id=%s request_id=%s",
+            type(e).__name__, job_id, b_name, b_request_id, resources,
+            user["id"], f_req["request_id"])
+        raise
     f_req.app.logger.info("Client used: %s for a conversion with %s",
         ", ".join("%s=%s" % item for item in resources.items()), b_name)
     if product in resources:
@@ -695,7 +711,8 @@ async def _completed(f_req, user, b_name, b_cfg, product, parsed, job, data):
     claimed = await _claim(f_req, user, b_name, b_cfg, parsed, job["id"],
         pages, resources)
     if claimed:
-        await _bill(f_req, user, b_name, product, resources)
+        await _bill(f_req, user, b_name, product, resources, job["id"],
+            parsed.request_id)
 
     log_id, log_rid = _log_ids(job["id"], parsed.request_id)
     app.logger.info(
