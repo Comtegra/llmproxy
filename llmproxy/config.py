@@ -15,7 +15,7 @@ class ConfigError(Exception):
 # handler passes the type it serves to proxy.request(), which rejects a model
 # of any other type before the request reaches the backend.
 BACKEND_TYPES = ("chat", "embedding", "transcription", "conversion",
-    "decision", "realtime", "web")
+    "decision", "realtime", "web", "speech")
 
 DECISION_LIMITS = {"max_questions": 16, "max_branches": 64,
     "max_response_bytes": 4 * 1024 * 1024}
@@ -115,6 +115,12 @@ def validate(cfg):
         if meta["type"] == "web":
             # The token authenticates the proxy to the gateway in front of
             # Firecrawl; the device names the billed products.
+            for key in ("token", "device"):
+                if type(meta.get(key)) is not str or not meta[key].strip():
+                    raise ConfigError('Backend "%s" %s must be a non-empty string' % (name, key))
+        if meta["type"] == "speech":
+            # The device names the billed product; the token authenticates
+            # the proxy to the TTS backend.
             for key in ("token", "device"):
                 if type(meta.get(key)) is not str or not meta[key].strip():
                     raise ConfigError('Backend "%s" %s must be a non-empty string' % (name, key))

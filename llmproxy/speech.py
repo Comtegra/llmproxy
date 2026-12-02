@@ -1,0 +1,103 @@
+"""Text-to-speech (POST /v1/audio/speech, OpenAI Audio Speech shape) and the
+voice list (GET /v1/audio/voices, no API key: it costs nothing and lets
+documentation show the voices).
+
+Billed per character of the client's ``input`` as one ONEOFF event
+``{backend}/{device}/speak``, recorded once the backend answers 200: the
+backend sends its headers only after the whole synthesis, so the work is done
+by then and a client that stops reading the audio is still billed.
+"""
+import aiohttp.web
+import yarl
+
+from . import auth, billing, errors, metrics, provenance, proxy
+
+BACKEND_TYPE = "speech"
+MAX_INPUT_CHARS = 4096
+FORMATS = ("wav", "flac", "ogg")
+DEFAULT_FORMAT = "wav"
+CHUNK_BYTES = 64 * 1024
+MAX_VOICES_BYTES = 1024 * 1024
+
+
+def default_backend(app):
+    """The only speech backend, or None when there is none or more than one."""
+    names = [name for name, cfg in app["config"].get("backends", {}).items()
+        if cfg["type"] == BACKEND_TYPE]
+    return names[0] if len(names) == 1 else None
+
+
+def validate(f_req, body):
+    """Check ``body`` in place before it reaches the backend; return its input."""
+    text = body.get("input")
+    if not isinstance(text, str) or not text.strip():
+        raise errors.bad_request(f_req,
+            "'input' must be a non-empty string.", param="input")
+    if len(text) > MAX_INPUT_CHARS:
+        raise errors.bad_request(f_req,
+            "'input' is %d characters long; the limit is %d." %
+                (len(text), MAX_INPUT_CHARS), param="input")
+    fmt = body.setdefault("response_format", DEFAULT_FORMAT)
+    if fmt not in FORMATS:
+        raise errors.bad_request(f_req,
+            "Unsupported response_format %r; use one of: %s." %
+                (fmt, ", ".join(FORMATS)), param="response_format")
+    return text
+
+
+async def speech(f_req):
+    app = f_req.app
+    user = await auth.require_auth(f_req)
+    checked = {}
+
+    def check(body):
+        checked["input"] = validate(f_req, body)
+
+    async with proxy.request(f_req, user=user, backend_type=BACKEND_TYPE,
+            default_model=default_backend(app), body_transform=check) as (
+                b_res, b_name, b_cfg):
+        await proxy.check_response(app, b_name, b_res,
+            request_id=f_req["request_id"])
+
+        chars = len(checked["input"])
+        await billing.record(f_req, user, {
+            "%s/%s/speak" % (b_name, b_cfg["device"]): chars,
+        })
+        app.logger.info("Client used: %d characters of %s", chars, b_name)
+        metrics.SPEECH_CHARACTERS_TOTAL.labels(b_name).inc(chars)
+
+        f_res = aiohttp.web.StreamResponse(headers={
+            "Content-Type": b_res.headers.get("Content-Type",
+                "application/octet-stream"),
+            **provenance.headers(app["config"]),
+        })
+        await f_res.prepare(f_req)
+        async for chunk in b_res.content.iter_chunked(CHUNK_BYTES):
+            await f_res.write(chunk)
+        await f_res.write_eof()
+        return f_res
+
+
+async def voices(f_req):
+    app = f_req.app
+    b_name = default_backend(app)
+    if b_name is None:
+        raise errors.json_error(f_req, aiohttp.web.HTTPNotFound,
+            "No speech model is configured.", openai_type="invalid_request_error",
+            anthropic_type="not_found_error", code="model_not_found")
+    b_cfg = app["config"]["backends"][b_name]
+    ssl = None if b_cfg.get("verify_ssl", True) else False
+    timeout = aiohttp.ClientTimeout(connect=app["config"]["timeout_connect"],
+        sock_read=app["config"]["timeout_read"])
+    with proxy.backend_errors(f_req, b_name) as b_start:
+        async with app["client"].get(yarl.URL(b_cfg["url"]) / "v1/voices",
+                headers={"Authorization": "Bearer %s" % b_cfg["token"]},
+                ssl=ssl, timeout=timeout) as b_res:
+            proxy.observe_backend_response(b_name, b_res, b_start)
+            await proxy.check_response(app, b_name, b_res,
+                request_id=f_req["request_id"], max_bytes=MAX_VOICES_BYTES)
+            try:
+                body = await proxy.read_limited(b_res, MAX_VOICES_BYTES)
+            except ValueError:
+                raise aiohttp.web.HTTPBadGateway(text="Voice list too large")
+    return aiohttp.web.Response(body=body, content_type="application/json")

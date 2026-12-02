@@ -13,9 +13,10 @@ deferred.
 Errors, /v1/models and /v1/embeddings are not generated content and are never
 marked; /v1/audio/transcriptions and /v1/files/convert get the header only
 (the output's semantics come from the input file -- the Art. 50(2)
-no-substantial-alteration carve-out). Decisions (/v1/systemone,
-/v1/decisions) are marked like the other generative endpoints (body + header,
-see decisions.marked_response). ``[provenance] enabled = false`` is the
+no-substantial-alteration carve-out). /v1/audio/speech is fully generated
+but its body is binary audio, so it gets the header only. Decisions
+(/v1/systemone, /v1/decisions) are marked like the other generative endpoints
+(body + header, see decisions.marked_response). ``[provenance] enabled = false`` is the
 SIGHUP-reloadable kill switch for an emergency rollback if a client's strict
 parser rejects the extra field.
 

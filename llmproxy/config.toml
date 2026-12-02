@@ -208,6 +208,17 @@ uri = "sqlite://db.sqlite"
 #heartbeat = 30               # optional: WS keepalive ping to the backend, seconds
 #health_path = "v1/health"    # optional: the STT pod serves health under /v1
 
+# Example text-to-speech backend (/v1/audio/speech, GET /v1/audio/voices).
+# Billed as one-off supertonic/<device>/speak, quantity = characters of input.
+#[backends.supertonic]
+#url = "https://supertonic.example.cgc-krk-01.comtegra.cloud"
+#token = "APP_TOKEN"           # the backend's endpoint key (bearer)
+#device = "a5000"
+#type = "speech"
+#model = "supertonic-3"        # replaces the client's model in the forwarded body
+#timeout = 120
+#health_path = "v1/health"
+
 # Example PDF->Markdown backend (marker microservice, /v1/files/convert).
 # Conversion can take minutes; use a long per-backend timeout. Client selects
 # it with form field model=pdf-to-markdown. Billed as one-off
