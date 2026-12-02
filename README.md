@@ -290,8 +290,16 @@ characters of the client's `input`. It is recorded when the backend answers
 `200` (the synthesis is finished by then), so a client that stops reading the
 audio is still billed; backend errors are not billed.
 
-`GET /v1/audio/voices` needs no API key and returns the backend's
-`GET /v1/voices` answer (`{"voices": [{"voice_id", "name"}]}`).
+The voice routes need no API key and are forwarded to the backend:
+
+| Proxy | Backend | Answer |
+|---|---|---|
+| `GET /v1/audio/voices` | `GET /v1/voices` | `{"voices": [{"voice_id", "name", "gender", "preview_url"}]}` |
+| `GET /v1/audio/voices/{id}` | `GET /v1/voices/{id}` | one voice |
+| `GET /v1/audio/voices/{id}/preview` | `GET /v1/voices/{id}/preview` | a short sample; `lang` and `format` query parameters pass through |
+
+`preview_url` is rewritten to the proxy's route. Samples are synthesized once
+and cached by the backend, so the open routes cost no GPU time per call.
 
 ```toml
 [backends.supertonic]

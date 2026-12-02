@@ -89,12 +89,22 @@ class TestSpeech(LLMProxyAppTestCase):
         self.assertListEqual(await self.get_events(), [])
 
 
-    async def test_voices_are_public_and_proxied_with_the_backend_token(self):
+    async def test_voices_are_public_and_point_previews_at_the_proxy(self):
+        front = "/v1/audio/voices/abc123/preview"
         async with self.client.get("/v1/audio/voices") as res:
             self.assertEqual(res.status, 200)
-            self.assertEqual(await res.json(),
-                {"voices": [{"voice_id": "M1", "name": "M1"}]})
-        self.assertEqual(self.calls()[-1][1]["Authorization"], "Bearer ttstoken")
+            self.assertEqual((await res.json())["voices"][0]["preview_url"], front)
+        async with self.client.get("/v1/audio/voices/abc123") as res:
+            self.assertEqual((await res.json())["preview_url"], front)
+        async with self.client.get("/v1/audio/voices/nope") as res:
+            self.assertEqual(res.status, 404)
+        async with self.client.get(front + "?lang=en&format=ogg&x=1") as res:
+            self.assertEqual(res.status, 200)
+            self.assertEqual(res.headers["Content-Type"], "audio/ogg")
+            self.assertTrue((await res.read()).startswith(b"OggS"))
+        query, headers = self.calls()[-1]
+        self.assertEqual(query, {"lang": "en", "format": "ogg"})
+        self.assertEqual(headers["Authorization"], "Bearer ttstoken")
         self.assertListEqual(await self.get_events(), [])
 
 

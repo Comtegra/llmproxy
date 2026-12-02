@@ -178,6 +178,8 @@ async def create_app(cfg):
         aiohttp.web.post("/v1/audio/transcriptions", audio.transcriptions),
         aiohttp.web.post("/v1/audio/speech", speech.speech),
         aiohttp.web.get("/v1/audio/voices", speech.voices),
+        aiohttp.web.get("/v1/audio/voices/{id:[A-Za-z0-9]+}", speech.voices),
+        aiohttp.web.get("/v1/audio/voices/{id:[A-Za-z0-9]+}/preview", speech.voices),
         aiohttp.web.get("/v1/realtime", realtime.realtime),
         aiohttp.web.post("/v1/files/convert", files.convert),
         # No HEAD: a poll may claim and bill the result, which a HEAD (no
