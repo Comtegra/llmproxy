@@ -262,8 +262,8 @@ def vision_resources(cfg, usage):
     prompt = usage.get("prompt_tokens")
     completion = usage.get("completion_tokens")
     requests = usage.get("requests")
-    # Optional: the contract added it after the first three counts.
-    unmetered = usage.get("unmetered_requests", 0)
+    # Required: without it calls answered without usage would go unbilled.
+    unmetered = usage.get("unmetered_requests")
     if not isinstance(model, str) or not all(map(billable_quantity,
             (prompt, completion, requests, unmetered))):
         raise Unbillable("malformed vision_usage")

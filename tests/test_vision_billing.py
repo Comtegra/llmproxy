@@ -66,11 +66,16 @@ class TestBilledResources(unittest.TestCase):
                 self.assertEqual(self.resources({**pages,
                     "ocr_engine": "vision", "vision_usage": usage()}), TOKENS)
 
-    def test_unmetered_requests_is_optional(self):
+    def test_unmetered_requests_is_required(self):
+        # The file-processor always sends it: a usage without it is a broken
+        # contract, not zero calls without usage.
         u = usage()
         del u["unmetered_requests"]
-        self.assertEqual(self.resources({"ocr_engine": "vision",
-            "vision_usage": u}), TOKENS)
+        for data in ({"ocr_engine": "vision", "vision_usage": u},
+                {"ocr_engine": "marker", "page_count": 2,
+                    "vision_usage": u}):
+            with self.subTest(data=data):
+                self.assertUnbillable(data)
 
     def test_completion_may_be_zero(self):
         self.assertEqual(self.resources({"ocr_engine": "vision",
@@ -448,6 +453,9 @@ class TestVisionDelivery(VisionTestCase):
                 usage(prompt_tokens=0, completion_tokens=0))}),
             ("malformed vision_usage", {**vision, "_usage_raw": json.dumps(
                 usage(prompt_tokens="many"))}),
+            ("malformed vision_usage", {**vision, "_usage_raw": json.dumps(
+                {"model": "myvision", "prompt_tokens": 1200,
+                    "completion_tokens": 300, "requests": 3})}),
             ("without vision_usage", {**vision, "_usage_raw": "null"}),
             ("without vision_usage", {**vision, "_usage_absent": "1"}),
             ("unknown ocr_engine", {**vision, "_engine_raw": '"paddle"'}),
