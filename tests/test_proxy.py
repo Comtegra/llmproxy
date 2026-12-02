@@ -1046,7 +1046,7 @@ class TestConfigValidation(unittest.IsolatedAsyncioTestCase):
                 meta = {"type": backend_type}
                 if backend_type == "decision":
                     meta.update(url="https://example.org", model="basal", device="a5000")
-                if backend_type in ("conversion", "realtime"):
+                if backend_type in ("conversion", "realtime", "web"):
                     meta.update(token="APP_TOKEN", device="a5000")
                 config.validate({"backends": {"m": meta}})
 

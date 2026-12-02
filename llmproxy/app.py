@@ -13,7 +13,7 @@ import yarl
 
 from . import (
     audio, auth, budget, chat, config, decision_openai, decisions, embeddings,
-    files, messages, metrics, ratelimit, realtime, responses,
+    files, messages, metrics, ratelimit, realtime, responses, web,
 )
 from .db import get_db, shutdown_all
 
@@ -187,6 +187,12 @@ async def create_app(cfg):
         # body) must not do.
         aiohttp.web.get("/v1/files/convert/{id}", files.conversion,
             allow_head=False),
+        aiohttp.web.post("/v1/web/{op:scrape|search|map|crawl}", web.operation),
+        # No HEAD: a GET of a completed crawl may bill it (see web.crawl_job).
+        aiohttp.web.get("/v1/web/crawl/{id}", web.crawl_job, allow_head=False),
+        aiohttp.web.get("/v1/web/crawl/{id}/errors", web.crawl_job,
+            allow_head=False),
+        aiohttp.web.delete("/v1/web/crawl/{id}", web.crawl_job),
         aiohttp.web.post("/v1/messages", messages.messages),
         aiohttp.web.post("/v1/responses", responses.responses),
     ]

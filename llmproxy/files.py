@@ -157,7 +157,7 @@ def _backend_json(f_req, b_name, body):
 
 
 @contextlib.contextmanager
-def _poll_slot(f_req, user, b_name):
+def poll_slot(f_req, user, b_name):
     """Hold one of the API key's poll slots, or raise 429.
 
     Every poll that reaches the backend goes through here.
@@ -358,7 +358,7 @@ async def conversion(f_req):
                 parsed):
         raise _not_found(f_req)
 
-    with _poll_slot(f_req, user, b_name):
+    with poll_slot(f_req, user, b_name):
         return await _poll(f_req, user, job_id, parsed, b_name, b_cfg)
 
 

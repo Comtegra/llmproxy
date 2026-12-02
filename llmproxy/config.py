@@ -15,7 +15,7 @@ class ConfigError(Exception):
 # handler passes the type it serves to proxy.request(), which rejects a model
 # of any other type before the request reaches the backend.
 BACKEND_TYPES = ("chat", "embedding", "transcription", "conversion",
-    "decision", "realtime")
+    "decision", "realtime", "web")
 
 DECISION_LIMITS = {"max_questions": 16, "max_branches": 64,
     "max_response_bytes": 4 * 1024 * 1024}
@@ -104,6 +104,12 @@ def validate(cfg):
                 raise ConfigError('Backend "%s" timeout must be finite and positive' % name)
         elif "decision_adapter" in meta:
             raise ConfigError('Backend "%s" decision_adapter requires type decision' % name)
+        if meta["type"] == "web":
+            # The token authenticates the proxy to the gateway in front of
+            # Firecrawl; the device names the billed products.
+            for key in ("token", "device"):
+                if type(meta.get(key)) is not str or not meta[key].strip():
+                    raise ConfigError('Backend "%s" %s must be a non-empty string' % (name, key))
         if meta["type"] == "conversion":
             # Besides authenticating the proxy to the backend, the token keys
             # the signature of background conversion ids (conversion_id.py):
