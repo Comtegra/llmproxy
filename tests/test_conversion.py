@@ -517,7 +517,8 @@ class TestBackgroundConversion(ConversionTestCase):
         self.assertNotIn("hello", str(data))
         line = next(line for line in logs.output
             if "Delivery claim outcome unknown" in line)
-        for part in (job_id, "backend_request_id=%s" % rid, "pages=7",
+        for part in (job_id, "backend_request_id=%s" % rid,
+                "resources={'mymarker/none/conversion': 7}",
                 "api_key_id=myuser", "model=mymarker"):
             self.assertIn(part, line)
         self.assertListEqual(await self.get_events(), [])

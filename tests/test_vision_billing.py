@@ -415,6 +415,8 @@ class TestVisionDelivery(VisionTestCase):
         status, _, data = await self.poll(job_id)
         self.assertEqual(status, 200, data)
         self.assertEqual(data["ocr_engine"], "vision")
+        # Reported as the backend sent it, though not billed.
+        self.assertEqual(data["page_count"], 6)
         self.assertEqual(data["vision_usage"],
             {"model": "myvision", **mockbackend.VISION_USAGE})
         self.assertEqual(await self.records(), [TOKENS])
@@ -669,8 +671,8 @@ class TestVisionDelivery(VisionTestCase):
         self.assertEqual(status, 504)
         line = next(line for line in logs.output
             if "Delivery claim outcome unknown" in line)
-        for part in ("pages=7", "'myvision/gpu1/prompt': 1200",
-                "'myvision/gpu1/completion': 300", PRODUCT):
+        for part in ("'%s': 7" % PRODUCT, "'myvision/gpu1/prompt': 1200",
+                "'myvision/gpu1/completion': 300"):
             self.assertIn(part, line)
         self.assertEqual(await self.records(), [])
 

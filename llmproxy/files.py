@@ -696,7 +696,6 @@ async def _completed(f_req, user, b_name, b_cfg, product, parsed, job, data):
     except Unbillable as e:
         _refuse(f_req, user, b_name, e, data,
             *_log_ids(job["id"], parsed.request_id))
-    pages = page_count_from_response(data)
 
     output = data.get(_content_key(data))
     if not isinstance(output, str):
@@ -709,14 +708,15 @@ async def _completed(f_req, user, b_name, b_cfg, product, parsed, job, data):
 
     result = {**job, "status": "completed", "success": True,
         "output": output, "output_format": data.get("output_format"),
-        "page_count": pages, "images": data.get("images", {})}
+        "page_count": data.get("page_count"),
+        "images": data.get("images", {})}
     for key in ("provenance", "ocr_engine", "vision_usage"):
         if key in data:
             result[key] = data[key]
     body = json.dumps(result).encode()
 
     claimed = await _claim(f_req, user, b_name, b_cfg, parsed, job["id"],
-        pages, resources)
+        resources)
     if claimed:
         await _bill(f_req, user, b_name, product, resources, job["id"],
             parsed.request_id)
@@ -724,14 +724,13 @@ async def _completed(f_req, user, b_name, b_cfg, product, parsed, job, data):
     log_id, log_rid = _log_ids(job["id"], parsed.request_id)
     app.logger.info(
         "Background conversion delivered: id=%s request_id=%s "
-        "backend_request_id=%s pages=%s billed=%s",
-        log_id, f_req["request_id"], log_rid, pages, claimed)
+        "backend_request_id=%s resources=%s billed=%s",
+        log_id, f_req["request_id"], log_rid, resources, claimed)
 
     return body
 
 
-async def _claim(f_req, user, b_name, b_cfg, parsed, job_id, pages,
-        resources):
+async def _claim(f_req, user, b_name, b_cfg, parsed, job_id, resources):
     """Claim the delivery of a completed job; True for its first pickup only.
 
     Anything but a 200 with a boolean (409: not completed after all, 404: the
@@ -768,8 +767,8 @@ async def _claim(f_req, user, b_name, b_cfg, parsed, job_id, pages,
         app.logger.error(
             "Delivery claim outcome unknown (if the backend granted it, this "
             "result was not billed): id=%s model=%s backend_request_id=%s "
-            "pages=%s resources=%s api_key_id=%s request_id=%s",
-            job_id, b_name, parsed.request_id, pages, resources, user["id"],
+            "resources=%s api_key_id=%s request_id=%s",
+            job_id, b_name, parsed.request_id, resources, user["id"],
             f_req["request_id"])
         raise
 
