@@ -10,7 +10,7 @@ by then and a client that stops reading the audio is still billed.
 import aiohttp.web
 import yarl
 
-from . import auth, billing, errors, metrics, provenance, proxy
+from . import auth, billing, errors, metrics, provenance, proxy, streaming
 
 BACKEND_TYPE = "speech"
 MAX_INPUT_CHARS = 4096
@@ -71,6 +71,7 @@ async def speech(f_req):
                 "application/octet-stream"),
             **provenance.headers(app["config"]),
         })
+        streaming.set_prepared_headers(f_req, f_res)
         await f_res.prepare(f_req)
         async for chunk in b_res.content.iter_chunked(CHUNK_BYTES):
             await f_res.write(chunk)

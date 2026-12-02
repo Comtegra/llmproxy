@@ -13,6 +13,7 @@ class TestSpeech(LLMProxyAppTestCase):
         app["config"]["backends"]["mytts"] = {
             "url": url, "token": "ttstoken", "device": "a5000",
             "type": "speech", "model": "tts-model-1"}
+        app["config"]["http_origin"] = "*"
         return app
 
     def calls(self):
@@ -40,6 +41,8 @@ class TestSpeech(LLMProxyAppTestCase):
         self.assertEqual(body, mockbackend.SPEECH_AUDIO)
         self.assertEqual(headers["Content-Type"], "audio/wav")
         self.assertEqual(headers["X-AI-Generated"], "true")
+        self.assertIn("X-Request-ID", headers)
+        self.assertEqual(headers["Access-Control-Allow-Origin"], "*")
         sent, sent_headers = self.calls()[-1]
         self.assertEqual(sent, {"input": text, "voice": "M1", "lang": "pl",
             "speed": 1.2, "model": "tts-model-1", "response_format": "wav"})
