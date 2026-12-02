@@ -224,20 +224,29 @@ def billing_product(f_req, b_name, b_cfg):
     return "%s/%s/conversion" % (b_name, device)
 
 
+# Largest quantity a result is billed for. A larger one would fail to be
+# written (Mongo's int64, SQLite's integer) after the delivery claim was
+# spent, leaving a delivered result with no record; 2**53 also stays exact
+# for consumers that read the quantities as doubles.
+MAX_QUANTITY = 2 ** 53
+
+
+def billable_quantity(value, minimum=0):
+    """Whether ``value`` can be billed: an int (not a bool) in range.
+
+    The one check of every quantity taken from a backend's answer.
+    """
+    return type(value) is int and minimum <= value <= MAX_QUANTITY
+
+
 def page_count_from_response(data):
     """Return a billable page count, or None if missing/unusable."""
     pages = data.get("page_count")
-    if isinstance(pages, bool) or not isinstance(pages, int) or pages <= 0:
-        return None
-    return pages
+    return pages if billable_quantity(pages, minimum=1) else None
 
 
 class Unbillable(Exception):
     """A result the proxy cannot bill exactly; the message says why."""
-
-
-def _count(value):
-    return type(value) is int and value >= 0
 
 
 def vision_resources(cfg, usage):
@@ -255,7 +264,7 @@ def vision_resources(cfg, usage):
     requests = usage.get("requests")
     # Optional: the contract added it after the first three counts.
     unmetered = usage.get("unmetered_requests", 0)
-    if not isinstance(model, str) or not all(map(_count,
+    if not isinstance(model, str) or not all(map(billable_quantity,
             (prompt, completion, requests, unmetered))):
         raise Unbillable("malformed vision_usage")
     if unmetered:

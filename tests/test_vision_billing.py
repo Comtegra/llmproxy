@@ -124,6 +124,31 @@ class TestBilledResources(unittest.TestCase):
             with self.subTest(name):
                 self.assertUnbillable(data)
 
+    def test_quantities_are_bounded(self):
+        # A quantity the database cannot store must be refused before the
+        # claim, not fail after it.
+        top = files.MAX_QUANTITY
+        self.assertEqual(top, 2 ** 53)
+        self.assertEqual(self.resources({"page_count": top}), {PRODUCT: top})
+        self.assertEqual(self.resources({"ocr_engine": "vision",
+            "vision_usage": usage(prompt_tokens=top, completion_tokens=top,
+                requests=top)}),
+            {"myvision/gpu1/prompt": top, "myvision/gpu1/completion": top})
+        for huge in (top + 1, 2 ** 63, 10 ** 30):
+            for data in ({"page_count": huge},
+                    {"ocr_engine": "vision",
+                        "vision_usage": usage(prompt_tokens=huge)},
+                    {"ocr_engine": "vision",
+                        "vision_usage": usage(completion_tokens=huge)},
+                    {"ocr_engine": "vision",
+                        "vision_usage": usage(requests=huge)},
+                    {"ocr_engine": "marker", "page_count": 2,
+                        "vision_usage": usage(unmetered_requests=huge)}):
+                with self.subTest(data=data):
+                    self.assertUnbillable(data)
+                    self.assertIsNone(files.page_count_from_response(
+                        {"page_count": huge}))
+
     def test_sync_answer_checked_against_the_order(self):
         def order(engine="marker", images=False, model=None):
             return files.Order(False, engine, images, model)
@@ -197,6 +222,12 @@ class VisionTestCase(ConversionTestCase):
             records.setdefault(row["rid"], {})[row["product"]] = \
                 row["quantity"]
         return list(records.values())
+
+    async def clear_records(self):
+        db = await get_db(self.app["config"]["db"]["uri"])
+        await db.db.execute("DELETE FROM event_oneoff")
+        await db.db.commit()
+        await db.close()
 
     def marker_calls(self):
         return [p for p in self.backend_calls() if p.startswith("/api/")]
@@ -473,6 +504,45 @@ class TestVisionDelivery(VisionTestCase):
         status, _, data = await self.poll(job_id)
         self.assertEqual(status, 200, data)
         self.assertEqual(await self.records(), [TOKENS])
+
+    async def test_huge_quantities_are_refused_before_the_claim(self):
+        cases = (
+            {"_pages": str(2 ** 63)},
+            {"ocr_engine": "vision",
+                "_usage_raw": json.dumps(usage(prompt_tokens=2 ** 63))},
+            {"read_images": "true",
+                "_usage_raw": json.dumps(usage(completion_tokens=10 ** 30))},
+        )
+        for fields in cases:
+            with self.subTest(fields=fields):
+                with self.assertLogs(self.app.logger, level="ERROR") as logs:
+                    status, _, data = await self.submit(background=None,
+                        **fields)
+                self.assertEqual(status, 502, data)
+                self.assertIn("cannot bill it", logs.output[-1])
+
+                job_id = await self.queued(**fields)
+                rid = conversion_id.parse(job_id).request_id
+                with self.assertLogs(self.app.logger, level="ERROR") as logs:
+                    status, _, data = await self.poll(job_id)
+                self.assertEqual(status, 502, data)
+                self.assertNotIn("hello", str(data))
+                self.assertIn("cannot bill it", logs.output[-1])
+                self.assertEqual(self.backend.app["marker_claims"], [])
+                self.assertEqual(await self.records(), [])
+
+                # Fixed on the backend: the first pickup bills, once.
+                job = self.backend.app["marker_jobs"][rid]
+                job["pages"] = 3
+                if job["vision"].get("vision_usage") is not None:
+                    job["vision"]["vision_usage"] = usage()
+                status, _, _ = await self.poll(job_id)
+                self.assertEqual(status, 200)
+                status, _, _ = await self.poll(job_id)
+                self.assertEqual(status, 200)
+                self.assertEqual(len(await self.records()), 1)
+                await self.clear_records()
+                self.backend.app["marker_claims"].clear()
 
     async def test_poll_checks_the_allowlist_at_delivery(self):
         job_id = await self.queued(ocr_engine="vision", vision_model="mymodel")
