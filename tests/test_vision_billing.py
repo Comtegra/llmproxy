@@ -644,6 +644,26 @@ class TestVisionDelivery(VisionTestCase):
                 "'myvision/gpu1/completion': 300"):
             self.assertIn(part, line)
 
+    async def test_billing_failure_on_the_sync_path_says_do_not_bill(self):
+        # The client gets a 500, not the result: billing it by hand would
+        # charge for nothing (and twice after a retry).
+        with mock.patch("llmproxy.billing.record",
+                    mock.AsyncMock(side_effect=RuntimeError("synthetic"))), \
+                self.assertLogs(self.app.logger, level="CRITICAL") as logs, \
+                self.assertLogs("aiohttp.server", level="ERROR"):
+            status, _, data = await self.submit(background=None,
+                read_images="true", _pages="4")
+
+        self.assertEqual(status, 500)
+        self.assertNotIn("hello", str(data))
+        line = next(line for line in logs.output
+            if "Billing record not" in line)
+        self.assertIn("result not delivered (do not bill)", line)
+        self.assertNotIn("bill by hand", line)
+        for part in ("api_key_id=myuser", "request_id=", "model=mymarker",
+                "'%s': 4" % PRODUCT, "'myvision/gpu1/prompt': 1200"):
+            self.assertIn(part, line)
+
     async def test_poll_checks_the_allowlist_at_delivery(self):
         job_id = await self.queued(ocr_engine="vision", vision_model="mymodel")
         files_cfg = self.app["config"]["files"]

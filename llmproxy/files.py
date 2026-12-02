@@ -363,17 +363,21 @@ async def _bill(f_req, user, b_name, product, resources, job_id=None,
         b_request_id=None):
     """Write the one billing record of a delivered result.
 
-    On a poll the delivery claim is already spent when this runs: if the
-    record cannot be written, no later pickup bills the result. The ids and
-    quantities are logged in full for billing by hand before the error goes
-    on (a DatabaseError still ends the worker, as everywhere).
+    On a poll (``job_id`` given) the delivery claim is already spent when
+    this runs: if the record cannot be written, no later pickup bills the
+    result, so the ids and quantities are logged in full for billing by
+    hand. On the synchronous path a failure here means the client never
+    gets the result, and the line says not to bill it. The error goes on
+    either way (a DatabaseError still ends the worker, as everywhere).
     """
     try:
         await billing.record(f_req, user, resources)
     except BaseException as e:
         f_req.app.logger.critical(
-            "Billing record not written, bill by hand (%s): id=%s model=%s "
+            "Billing record not written, %s (%s): id=%s model=%s "
             "backend_request_id=%s resources=%s api_key_id=%s request_id=%s",
+            "bill by hand" if job_id is not None
+                else "result not delivered (do not bill)",
             type(e).__name__, job_id, b_name, b_request_id, resources,
             user["id"], f_req["request_id"])
         raise
