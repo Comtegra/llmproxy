@@ -1,4 +1,5 @@
 import asyncio
+import collections
 import contextlib
 import json
 
@@ -53,7 +54,20 @@ DEFAULT_MAX_POLL_RESPONSE_BYTES = 128 * 1024 ** 2
 _polls_in_flight = {}
 
 # Multipart values are strings; accept the spellings clients send for a bool.
-_BACKGROUND = {"true": True, "1": True, "false": False, "0": False}
+_BOOL = {"true": True, "1": True, "false": False, "0": False}
+
+# ocr_engine values (file-processor contract). "vision" converts page by page
+# with a vision model and is billed by its tokens only.
+OCR_ENGINES = ("marker", "vision")
+
+# Fields only the backend's answer may carry. Billing reads them from that
+# answer alone; dropping them from the form keeps a client from handing the
+# backend a value it might echo.
+_RESPONSE_ONLY_FIELDS = ("page_count", "vision_usage", "delivery_claimed")
+
+# What the client ordered: vision_model is None unless a vision model runs.
+Order = collections.namedtuple("Order",
+    "background ocr_engine read_images vision_model")
 
 # Fields of the backend's poll response the converted text can never be
 # stored under (mirrors the backend's choice of the content key). A copy of
@@ -61,7 +75,7 @@ _BACKGROUND = {"true": True, "1": True, "false": False, "0": False}
 # both together, or a client choosing such an output_format gets a 502.
 _RESERVED_KEYS = frozenset({"status", "success", "images", "page_count",
     "output_format", "provenance", "delivery_claimed", "error_code", "error",
-    "request_id"})
+    "request_id", "ocr_engine", "vision_usage"})
 
 
 def _bad_background(f_req):
@@ -81,30 +95,116 @@ def _not_found(f_req):
         code="conversion_not_found")
 
 
+def vision_backend(cfg, name):
+    """Config of the chat backend serving vision model ``name``, or None.
+
+    A vision model is usable while it is in [files] vision_models and a chat
+    backend: the same check a chat request gets, since any API key may use any
+    chat model. Checked again at delivery, after a reload may have changed it.
+    """
+    if not isinstance(name, str) \
+            or name not in cfg.get("files", {}).get("vision_models", []):
+        return None
+    b_cfg = cfg.get("backends", {}).get(name)
+    if b_cfg is None or b_cfg["type"] != "chat":
+        return None
+    return b_cfg
+
+
+def _form_value(f_req, body, key):
+    """The single text value of an optional form field, or None.
+
+    A repeated field is refused: the proxy and the backend could each read a
+    different copy, and the proxy bills by the one it checked.
+    """
+    values = body.popall(key, [])
+    if len(values) > 1 or any(not isinstance(v, str) for v in values):
+        raise errors.bad_request(f_req,
+            "Invalid value for %r: expected a single text field." % key,
+            param=key)
+    return values[0] if values else None
+
+
+def _ocr_order(f_req, body):
+    """Check the OCR fields and put them on the form; return them.
+
+    ``ocr_engine`` and ``read_images`` are always sent, and so is the vision
+    model whenever one runs: the backend's defaults are its operator's, and
+    what the client is billed for must not depend on them.
+    """
+    cfg = f_req.app["config"]
+
+    engine = _form_value(f_req, body, "ocr_engine")
+    engine = "marker" if engine is None else engine.strip().lower()
+    if engine not in OCR_ENGINES:
+        raise errors.bad_request(f_req,
+            "Invalid value for 'ocr_engine': expected one of: %s." %
+                ", ".join(OCR_ENGINES), param="ocr_engine")
+
+    value = _form_value(f_req, body, "read_images")
+    read_images = False if value is None else _BOOL.get(value.lower())
+    if read_images is None:
+        raise errors.bad_request(f_req,
+            "Invalid value for 'read_images': expected 'true' or 'false'.",
+            param="read_images")
+    if read_images and engine == "vision":
+        raise errors.bad_request(f_req,
+            "'read_images' applies to ocr_engine 'marker' only.",
+            param="read_images")
+
+    model = _form_value(f_req, body, "vision_model")
+    uses_vision = engine == "vision" or read_images
+    if uses_vision or model is not None:
+        allowed = cfg.get("files", {}).get("vision_models", [])
+        if not allowed:
+            raise errors.bad_request(f_req,
+                "Vision OCR is not available on this server.",
+                param="vision_model" if model is not None
+                    else "ocr_engine" if engine == "vision"
+                    else "read_images")
+        if model is None:
+            model = allowed[0]
+        if vision_backend(cfg, model) is None:
+            raise errors.bad_request(f_req,
+                "The model %r is not available for vision OCR; use one of: "
+                "%s." % (model, ", ".join(allowed)), param="vision_model")
+
+    body["ocr_engine"] = engine
+    body["read_images"] = "true" if read_images else "false"
+    if uses_vision:
+        body["vision_model"] = model
+    return engine, read_images, model if uses_vision else None
+
+
 def prepare_marker_body(f_req, body):
     """Validate upload fields and strip llmproxy-only form keys.
 
     Marker expects ``file`` (and optional ``output_format``); ``model`` is only
-    used by the proxy for backend selection / billing. Returns whether the
-    client asked for a background conversion. ``background`` is always sent
-    explicitly: the backend's own default (MARKER_DATALAB_COMPAT_SYNC) may be
-    async for other clients, and a sync request must not inherit it.
+    used by the proxy for backend selection / billing. Returns the client's
+    Order. ``background`` is always sent explicitly: the backend's own default
+    (MARKER_DATALAB_COMPAT_SYNC) may be async for other clients, and a sync
+    request must not inherit it.
     """
     file_field = body.get("file")
     if not isinstance(file_field, aiohttp.web.FileField):
         raise aiohttp.web.HTTPUnprocessableEntity(text="file is required")
 
     value = body.pop("background", "false")
-    background = _BACKGROUND.get(value.lower()) \
+    background = _BOOL.get(value.lower()) \
         if isinstance(value, str) else None
     if background is None:
         raise _bad_background(f_req)
     body["background"] = "true" if background else "false"
 
+    for key in _RESPONSE_ONLY_FIELDS:
+        body.popall(key, None)
+
+    order = Order(background, *_ocr_order(f_req, body))
+
     body.pop("model", None)
     if "output_format" not in body:
         body["output_format"] = "markdown"
-    return background
+    return order
 
 
 def billing_product(f_req, b_name, b_cfg):
@@ -130,6 +230,125 @@ def page_count_from_response(data):
     if isinstance(pages, bool) or not isinstance(pages, int) or pages <= 0:
         return None
     return pages
+
+
+class Unbillable(Exception):
+    """A result the proxy cannot bill exactly; the message says why."""
+
+
+def _count(value):
+    return type(value) is int and value >= 0
+
+
+def vision_resources(cfg, usage):
+    """Chat products of a result's ``vision_usage``, or raise Unbillable.
+
+    ``vision_usage`` sums the vision model calls that got an answer: tokens,
+    ``requests``, and ``unmetered_requests`` (answers without usage). Empty
+    when no call was made.
+    """
+    if not isinstance(usage, dict):
+        raise Unbillable("vision_usage is not an object")
+    model = usage.get("model")
+    prompt = usage.get("prompt_tokens")
+    completion = usage.get("completion_tokens")
+    requests = usage.get("requests")
+    # Optional: the contract added it after the first three counts.
+    unmetered = usage.get("unmetered_requests", 0)
+    if not isinstance(model, str) or not all(map(_count,
+            (prompt, completion, requests, unmetered))):
+        raise Unbillable("malformed vision_usage")
+    if unmetered:
+        raise Unbillable("%d vision model call(s) answered without usage"
+            % unmetered)
+    if not requests:
+        if prompt or completion:
+            raise Unbillable("vision_usage has tokens but no requests")
+        return {}
+    if not prompt and not completion:
+        raise Unbillable("vision model calls reported no tokens")
+    b_cfg = vision_backend(cfg, model)
+    if b_cfg is None:
+        raise Unbillable("vision model %r is not in [files] vision_models"
+            % model)
+    device = b_cfg.get("device")
+    if not isinstance(device, str) or not device.strip():
+        raise Unbillable("vision model %r has no device to bill" % model)
+    return {
+        "%s/%s/prompt" % (model, device): prompt,
+        "%s/%s/completion" % (model, device): completion,
+    }
+
+
+def billed_resources(cfg, product, data, order=None):
+    """Everything one delivered result is billed for, or raise Unbillable.
+
+    ``product`` is the conversion product, billed per page unless the vision
+    engine converted the document. ``order`` is what the client asked for,
+    known on the synchronous path only: a poll checks the answer by itself.
+    The result is never empty, so no zero record is written.
+    """
+    engine = data.get("ocr_engine")
+    usage = data.get("vision_usage")
+    if "ocr_engine" not in data:
+        # A file-processor from before vision OCR: marker only, as before.
+        if usage is not None:
+            raise Unbillable("vision_usage without ocr_engine")
+        if order is not None and order.vision_model is not None:
+            raise Unbillable("a vision model was ordered but the backend "
+                "does not report ocr_engine (update the file-processor)")
+        engine = "marker"
+    elif engine not in OCR_ENGINES:
+        raise Unbillable("unknown ocr_engine")
+
+    resources = {}
+    if engine != "vision":
+        pages = page_count_from_response(data)
+        if pages is None:
+            raise Unbillable("no billable page_count")
+        resources[product] = pages
+    elif usage is None:
+        raise Unbillable("ocr_engine 'vision' without vision_usage")
+
+    tokens = {} if usage is None else vision_resources(cfg, usage)
+
+    if order is not None:
+        if engine != order.ocr_engine:
+            raise Unbillable("ocr_engine %r was ordered, the backend used %r"
+                % (order.ocr_engine, engine))
+        if tokens and usage["model"] != order.vision_model:
+            raise Unbillable("the backend used vision model %r, the order "
+                "was %r" % (usage["model"], order.vision_model))
+
+    resources.update(tokens)
+    if not resources:
+        raise Unbillable("no tokens or pages to bill")
+    return resources
+
+
+def _refuse(f_req, user, b_name, reason, data, log_id=None, log_rid=None):
+    """Log a result that cannot be billed, then raise 502 without it.
+
+    The line carries what a person needs to bill the work by hand.
+    """
+    f_req.app.logger.error(
+        "File-convert result not delivered, cannot bill it (%s): model=%s "
+        "api_key_id=%s request_id=%s id=%s backend_request_id=%s "
+        "ocr_engine=%.64r page_count=%.64r vision_usage=%.512r",
+        reason, b_name, user["id"], f_req["request_id"], log_id, log_rid,
+        data.get("ocr_engine"), data.get("page_count"),
+        data.get("vision_usage"))
+    raise aiohttp.web.HTTPBadGateway(
+        text="File conversion backend returned a result that cannot be "
+            "billed")
+
+
+async def _bill(f_req, user, b_name, product, resources):
+    await billing.record(f_req, user, resources)
+    f_req.app.logger.info("Client used: %s for a conversion with %s",
+        ", ".join("%s=%s" % item for item in resources.items()), b_name)
+    if product in resources:
+        metrics.FILE_CONVERSIONS_TOTAL.labels(b_name).inc(resources[product])
 
 
 _INVALID_JSON = object()
@@ -211,11 +430,11 @@ async def convert(f_req):
 
     user = await auth.require_auth(f_req)
 
-    background = False
+    order = None
 
     def transform(body):
-        nonlocal background
-        background = prepare_marker_body(f_req, body)
+        nonlocal order
+        order = prepare_marker_body(f_req, body)
 
     async with proxy.request(
             f_req, transform, user=user, path=MARKER_PATH,
@@ -241,18 +460,16 @@ async def convert(f_req):
             exc.body = body
             raise exc
 
-        if background:
+        if order.background:
             return _accepted(f_req, user, b_name, b_cfg, data)
 
-        # Page count is the only billable quantity. Same fail-loud policy as
-        # transcription duration: never emit a zero/corrupt billing row.
-        pages = page_count_from_response(data)
-        if pages is None:
-            app.logger.error(
-                "File-convert backend %s returned no billable page_count: "
-                "request_id=%s", b_name, f_req["request_id"])
-            raise aiohttp.web.HTTPBadGateway(
-                text="File conversion backend returned no page_count")
+        # Same fail-loud policy as transcription duration: never emit a
+        # zero/corrupt billing row.
+        product = billing_product(f_req, b_name, b_cfg)
+        try:
+            resources = billed_resources(app["config"], product, data, order)
+        except Unbillable as e:
+            _refuse(f_req, user, b_name, e, data)
 
         f_hdrs = {"Content-Type":
             b_res.headers.get("Content-Type", "application/json")}
@@ -262,12 +479,7 @@ async def convert(f_req):
 
         f_res = aiohttp.web.Response(body=body, headers=f_hdrs)
 
-        await billing.record(f_req, user, {
-            billing_product(f_req, b_name, b_cfg): pages,
-        })
-
-        app.logger.info("Client used: %d page(s) of %s", pages, b_name)
-        metrics.FILE_CONVERSIONS_TOTAL.labels(b_name).inc(pages)
+        await _bill(f_req, user, b_name, product, resources)
 
         return f_res
 
@@ -445,15 +657,14 @@ async def _completed(f_req, user, b_name, b_cfg, product, parsed, job, data):
     app = f_req.app
 
     # Every check that can refuse the result runs before the delivery claim,
-    # so a refused result leaves the claim for the first pickup that works.
+    # so a refused result leaves the claim for the first pickup that works
+    # (after the backend or [files] vision_models is fixed).
+    try:
+        resources = billed_resources(app["config"], product, data)
+    except Unbillable as e:
+        _refuse(f_req, user, b_name, e, data,
+            *_log_ids(job["id"], parsed.request_id))
     pages = page_count_from_response(data)
-    if pages is None:
-        app.logger.error(
-            "File-convert backend %s returned no billable page_count for "
-            "id=%s: request_id=%s", b_name,
-            _log_ids(job["id"], parsed.request_id)[0], f_req["request_id"])
-        raise aiohttp.web.HTTPBadGateway(
-            text="File conversion backend returned no page_count")
 
     output = data.get(_content_key(data))
     if not isinstance(output, str):
@@ -467,27 +678,27 @@ async def _completed(f_req, user, b_name, b_cfg, product, parsed, job, data):
     result = {**job, "status": "completed", "success": True,
         "output": output, "output_format": data.get("output_format"),
         "page_count": pages, "images": data.get("images", {})}
-    if "provenance" in data:
-        result["provenance"] = data["provenance"]
+    for key in ("provenance", "ocr_engine", "vision_usage"):
+        if key in data:
+            result[key] = data[key]
     body = json.dumps(result).encode()
 
     claimed = await _claim(f_req, user, b_name, b_cfg, parsed, job["id"],
-        pages)
+        pages, resources)
     if claimed:
-        await billing.record(f_req, user, {product: pages})
-        app.logger.info("Client used: %d page(s) of %s", pages, b_name)
-        metrics.FILE_CONVERSIONS_TOTAL.labels(b_name).inc(pages)
+        await _bill(f_req, user, b_name, product, resources)
 
     log_id, log_rid = _log_ids(job["id"], parsed.request_id)
     app.logger.info(
         "Background conversion delivered: id=%s request_id=%s "
-        "backend_request_id=%s pages=%d billed=%s",
+        "backend_request_id=%s pages=%s billed=%s",
         log_id, f_req["request_id"], log_rid, pages, claimed)
 
     return body
 
 
-async def _claim(f_req, user, b_name, b_cfg, parsed, job_id, pages):
+async def _claim(f_req, user, b_name, b_cfg, parsed, job_id, pages,
+        resources):
     """Claim the delivery of a completed job; True for its first pickup only.
 
     Anything but a 200 with a boolean (409: not completed after all, 404: the
@@ -496,8 +707,8 @@ async def _claim(f_req, user, b_name, b_cfg, parsed, job_id, pages):
     and billing every poll overcharges while billing none gives it away.
 
     A claim that fails without an answer (timeout, lost connection) may have
-    been granted all the same: then the first pickup is spent and these pages
-    are never billed. Logged with everything needed to bill them by hand.
+    been granted all the same: then the first pickup is spent and the result
+    is never billed. Logged with everything needed to bill it by hand.
     """
     app = f_req.app
 
@@ -522,10 +733,10 @@ async def _claim(f_req, user, b_name, b_cfg, parsed, job_id, pages):
                 status = b_res.status
     except (aiohttp.web.HTTPException, asyncio.CancelledError):
         app.logger.error(
-            "Delivery claim outcome unknown (if the backend granted it, these "
-            "pages were not billed): id=%s model=%s backend_request_id=%s "
-            "pages=%d api_key_id=%s request_id=%s",
-            job_id, b_name, parsed.request_id, pages, user["id"],
+            "Delivery claim outcome unknown (if the backend granted it, this "
+            "result was not billed): id=%s model=%s backend_request_id=%s "
+            "pages=%s resources=%s api_key_id=%s request_id=%s",
+            job_id, b_name, parsed.request_id, pages, resources, user["id"],
             f_req["request_id"])
         raise
 
