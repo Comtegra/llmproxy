@@ -278,11 +278,11 @@ def vision_resources(cfg, usage):
         raise Unbillable("vision model calls reported no tokens")
     b_cfg = vision_backend(cfg, model)
     if b_cfg is None:
-        raise Unbillable("vision model %r is not in [files] vision_models"
+        raise Unbillable("vision model %.64r is not in [files] vision_models"
             % model)
     device = b_cfg.get("device")
     if not isinstance(device, str) or not device.strip():
-        raise Unbillable("vision model %r has no device to bill" % model)
+        raise Unbillable("vision model %.64r has no device to bill" % model)
     return {
         "%s/%s/prompt" % (model, device): prompt,
         "%s/%s/completion" % (model, device): completion,
@@ -329,11 +329,11 @@ def billed_resources(cfg, product, data, order=None):
 
     if order is not None:
         if engine != order.ocr_engine:
-            raise Unbillable("ocr_engine %r was ordered, the backend used %r"
+            raise Unbillable("ocr_engine %r was ordered, the backend used %.64r"
                 % (order.ocr_engine, engine))
         if tokens and usage["model"] != order.vision_model:
-            raise Unbillable("the backend used vision model %r, the order "
-                "was %r" % (usage["model"], order.vision_model))
+            raise Unbillable("the backend used vision model %.64r, the "
+                "order was %.64r" % (usage["model"], order.vision_model))
 
     resources.update(tokens)
     if not resources:
@@ -344,10 +344,11 @@ def billed_resources(cfg, product, data, order=None):
 def _refuse(f_req, user, b_name, reason, data, log_id=None, log_rid=None):
     """Log a result that cannot be billed, then raise 502 without it.
 
-    The line carries what a person needs to bill the work by hand.
+    The line carries what a person needs to bill the work by hand. Every
+    part from the backend is cut short: a backend answer can be megabytes.
     """
     f_req.app.logger.error(
-        "File-convert result not delivered, cannot bill it (%s): model=%s "
+        "File-convert result not delivered, cannot bill it (%.200s): model=%s "
         "api_key_id=%s request_id=%s id=%s backend_request_id=%s "
         "ocr_engine=%.64r page_count=%.64r vision_usage=%.512r",
         reason, b_name, user["id"], f_req["request_id"], log_id, log_rid,

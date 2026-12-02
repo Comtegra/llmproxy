@@ -557,6 +557,32 @@ class TestVisionDelivery(VisionTestCase):
         self.assertEqual(self.backend.app["marker_claims"], [])
         self.assertEqual(await self.records(), [])
 
+    async def test_refusal_log_line_is_bounded(self):
+        huge = "m" * 1024 ** 2
+        for fields in ({"ocr_engine": "vision",
+                    "_usage_raw": json.dumps(usage(model=huge))},
+                {"ocr_engine": "vision", "_engine_raw": json.dumps(huge)}):
+            with self.subTest(field=next(iter(fields.values()))[:20]):
+                with self.assertLogs(self.app.logger, level="ERROR") as logs:
+                    status, _, _ = await self.submit(background=None,
+                        **fields)
+                self.assertEqual(status, 502)
+                self.assertLess(len(logs.output[-1]), 2048)
+
+                job_id = await self.queued(**fields)
+                with self.assertLogs(self.app.logger, level="ERROR") as logs:
+                    status, _, _ = await self.poll(job_id)
+                self.assertEqual(status, 502)
+                self.assertLess(len(logs.output[-1]), 2048)
+
+        # The poll takes page_count as the backend sent it.
+        job_id = await self.queued(_pages=json.dumps(huge))
+        with self.assertLogs(self.app.logger, level="ERROR") as logs:
+            status, _, _ = await self.poll(job_id)
+        self.assertEqual(status, 502)
+        self.assertLess(len(logs.output[-1]), 2048)
+        self.assertEqual(await self.records(), [])
+
     async def test_huge_quantities_are_refused_before_the_claim(self):
         cases = (
             {"_pages": str(2 ** 63)},
