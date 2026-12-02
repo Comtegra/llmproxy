@@ -284,10 +284,22 @@ claim: once the backend or the config is fixed, the first pickup bills.
 
 A file-processor without vision OCR (no `ocr_engine` in its answer) keeps
 being billed per page as before, as long as no vision model was ordered.
-Deploy the file-processor with vision OCR first. Vision OCR adds no rate
-limits or token budgets of its own: the submission counts against the
-conversion model's `rpm`/`concurrency`, and the file-processor's calls to
-the vision model against its service key's.
+Deploy in this order (an older proxy passes the vision fields through
+unchecked and unbilled):
+
+1. This proxy with `[files] vision_models` empty: vision orders are a
+   `400`, marker conversions work as before.
+2. The file-processor with vision OCR, without `MARKER_VISION_BASE_URL`.
+3. To turn it on: the file-processor's service key in this proxy, the
+   file-processor's vision settings with the same model aliases, then
+   `[files] vision_models` and SIGHUP.
+
+Vision OCR adds no rate limits or token budgets of its own: the submission
+counts against the conversion model's `rpm`/`concurrency`, and the
+file-processor's calls to the vision model against its service key's. That
+key is subject to the vision models' `rpm`/`concurrency` like any other and
+is shared by all clients: do not set a limit on a vision backend below the
+file-processor's traffic (or set it to 0).
 
 ## Web search and scraping (/v1/web)
 
