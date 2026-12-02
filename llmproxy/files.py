@@ -580,9 +580,11 @@ def _log_ids(job_id, b_request_id):
 
     The backend's request id is enough to fetch the result from the backend
     with its token, and the conversion id carries it (base64), so neither is
-    logged in full except where a person needs it to bill by hand ("Delivery
-    claim outcome unknown"). The end of the id's tag and the start of the
-    backend request id still tie the lines of one conversion together.
+    logged in full except where a person needs it to bill by hand after the
+    claim was spent ("Delivery claim outcome unknown", "Billing record not
+    written" / "may not have been written"). The end of the id's tag and the
+    start of the backend request id still tie the lines of one conversion
+    together.
     """
     return "fc_...%s" % job_id[-8:], b_request_id[:8]
 
