@@ -19,6 +19,9 @@ logger = logging.getLogger(__name__)
 _mongo_clients = {}
 _mongo_lock = asyncio.Lock()
 
+# Default serverSelectionTimeoutMS for Mongo clients (see MongoDatabase._connect).
+SERVER_SELECTION_TIMEOUT_MS = 5000
+
 
 async def shutdown_all():
     """Close every process-global database client.
@@ -136,17 +139,39 @@ class MongoDatabase:
 
         self = cls()
 
+        # pymongo's default server selection timeout is 30 s: during a Mongo
+        # outage every auth lookup, billing write and health ping would hang
+        # that long. A URI that sets serverSelectionTimeoutMS itself wins.
+        opts = {}
+        if "serverselectiontimeoutms" not in uri.lower():
+            opts["serverSelectionTimeoutMS"] = SERVER_SELECTION_TIMEOUT_MS
+
         self.db = motor.motor_asyncio.AsyncIOMotorClient(uri,
             tz_aware=True, connect=True,
-            server_api=pymongo.server_api.ServerApi('1'))
+            server_api=pymongo.server_api.ServerApi('1'), **opts)
 
         treg = bson.codec_options.TypeRegistry([DecimalCodec()])
         self.copt = bson.codec_options.CodecOptions(type_registry=treg)
 
-        await self.db.admin.command("ping")
+        try:
+            await self.db.admin.command("ping")
+        except pymongo.errors.PyMongoError as e:
+            # The client was never published to _mongo_clients, so nothing
+            # else would ever close it: without this every failed attempt (the
+            # startup retry loop makes many) leaks a pool and monitor threads.
+            self.db.close()
+            raise DatabaseError(e) from e
         logger.debug("Connected to database")
 
         return self
+
+    async def ping(self):
+        import pymongo.errors
+
+        try:
+            await self.db.admin.command("ping")
+        except pymongo.errors.PyMongoError as e:
+            raise DatabaseError(e) from e
 
     async def close(self):
         # Deliberately a no-op. The close_db middleware calls close() after
