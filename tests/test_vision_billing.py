@@ -2,6 +2,7 @@
 the one billing record per delivered result (conversion pages and/or the
 vision model's chat tokens, from the backend's answer only)."""
 
+import asyncio
 import json
 import logging
 import unittest
@@ -192,27 +193,54 @@ class TestBilledResources(unittest.TestCase):
 
 
 class TestBillFailure(unittest.IsolatedAsyncioTestCase):
-    async def test_database_error_after_the_claim_logs_what_to_bill(self):
+    async def bill_failing(self, error, expect, job_id="fc_job",
+            b_request_id="0123abcd" * 4):
+        """_bill with the database insert raising ``error``; the log line."""
         logger = logging.getLogger("test.vision.bill")
         app = type("App", (dict,), {"logger": logger})(
             config={"db": {"uri": "unused"}})
         req = type("Request", (dict,), {"app": app})(request_id="req-1")
-        db = mock.Mock(billing_record_add=mock.AsyncMock(
-            side_effect=DatabaseError("synthetic")))
-        resources = {PRODUCT: 4, **TOKENS}
+        db = mock.Mock(billing_record_add=mock.AsyncMock(side_effect=error))
 
         with mock.patch("llmproxy.billing.get_db",
                     mock.AsyncMock(return_value=db)), \
                 self.assertLogs(logger, level="CRITICAL") as logs, \
-                self.assertRaises(aiohttp.web.GracefulExit):
+                self.assertRaises(expect):
             await files._bill(req, {"id": "key-1"}, "mymarker", PRODUCT,
-                resources, "fc_job", "0123abcd" * 4)
+                {PRODUCT: 4, **TOKENS}, job_id, b_request_id)
 
-        line = next(line for line in logs.output if "bill by hand" in line)
-        for part in ("api_key_id=key-1", "request_id=req-1", "id=fc_job",
-                "backend_request_id=%s" % ("0123abcd" * 4),
+        line = next(line for line in logs.output if "Billing record" in line)
+        for part in ("api_key_id=key-1", "request_id=req-1",
                 "'myvision/gpu1/prompt': 1200", "'%s': 4" % PRODUCT):
             self.assertIn(part, line)
+        return line
+
+    async def test_database_error_after_the_claim_logs_what_to_bill(self):
+        line = await self.bill_failing(DatabaseError("synthetic"),
+            aiohttp.web.GracefulExit)
+        self.assertIn("Billing record not written; bill by hand", line)
+        for part in ("id=fc_job", "backend_request_id=%s" % ("0123abcd" * 4)):
+            self.assertIn(part, line)
+
+    async def test_other_errors_after_the_claim_ask_to_look_first(self):
+        # A cancellation or timeout can come after the insert was sent.
+        for error in (asyncio.CancelledError(), TimeoutError()):
+            with self.subTest(error=type(error).__name__):
+                line = await self.bill_failing(error, type(error))
+                self.assertIn("Billing record may not have been written; "
+                    "check billing_record for request_id=req-1 before "
+                    "billing by hand", line)
+
+    async def test_sync_path_never_asks_to_bill(self):
+        line = await self.bill_failing(DatabaseError("synthetic"),
+            aiohttp.web.GracefulExit, job_id=None, b_request_id=None)
+        self.assertIn("Billing record not written; result not delivered "
+            "(do not bill)", line)
+        line = await self.bill_failing(asyncio.CancelledError(),
+            asyncio.CancelledError, job_id=None, b_request_id=None)
+        self.assertIn("may not have been written; result not delivered "
+            "(do not bill; check billing_record for request_id=req-1", line)
+        self.assertNotIn("by hand", line)
 
 
 class VisionTestCase(ConversionTestCase):
@@ -637,7 +665,9 @@ class TestVisionDelivery(VisionTestCase):
         self.assertEqual(status, 500)
         self.assertNotIn("hello", str(data))
         self.assertEqual(len(self.backend.app["marker_claims"]), 1)
-        line = next(line for line in logs.output if "bill by hand" in line)
+        line = next(line for line in logs.output if "Billing record" in line)
+        self.assertIn("may not have been written; check billing_record for "
+            "request_id=", line)
         for part in ("RuntimeError", "api_key_id=myuser", "request_id=",
                 "id=%s" % job_id, "backend_request_id=%s" % rid,
                 "'%s': 4" % PRODUCT, "'myvision/gpu1/prompt': 1200",
@@ -657,9 +687,9 @@ class TestVisionDelivery(VisionTestCase):
         self.assertEqual(status, 500)
         self.assertNotIn("hello", str(data))
         line = next(line for line in logs.output
-            if "Billing record not" in line)
-        self.assertIn("result not delivered (do not bill)", line)
-        self.assertNotIn("bill by hand", line)
+            if "Billing record" in line)
+        self.assertIn("result not delivered (do not bill", line)
+        self.assertNotIn("by hand", line)
         for part in ("api_key_id=myuser", "request_id=", "model=mymarker",
                 "'%s': 4" % PRODUCT, "'myvision/gpu1/prompt': 1200"):
             self.assertIn(part, line)

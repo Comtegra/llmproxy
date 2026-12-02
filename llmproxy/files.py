@@ -9,6 +9,7 @@ import yarl
 from . import (
     auth, billing, conversion_id, errors, metrics, provenance, proxy, streaming,
 )
+from .db import DatabaseError
 
 
 # Marker Datalab-compat path (PDF -> Markdown). Not path-preserving:
@@ -369,17 +370,29 @@ async def _bill(f_req, user, b_name, product, resources, job_id=None,
     hand. On the synchronous path a failure here means the client never
     gets the result, and the line says not to bill it. The error goes on
     either way (a DatabaseError still ends the worker, as everywhere).
+
+    Only a DatabaseError says the insert failed. Anything else (a
+    cancellation, a timeout after the insert was sent) may come after the
+    record was written, so the line asks to look for it by request id.
     """
     try:
         await billing.record(f_req, user, resources)
     except BaseException as e:
+        failed = isinstance(e, DatabaseError) \
+            or isinstance(e.__cause__, DatabaseError)
+        if job_id is not None:
+            action = "bill by hand" if failed else "check billing_record " \
+                "for request_id=%s before billing by hand" % f_req["request_id"]
+        else:
+            action = "result not delivered (do not bill%s)" % ("" if failed
+                else "; check billing_record for request_id=%s and remove a "
+                    "record there" % f_req["request_id"])
         f_req.app.logger.critical(
-            "Billing record not written, %s (%s): id=%s model=%s "
+            "Billing record %s; %s (%s): id=%s model=%s "
             "backend_request_id=%s resources=%s api_key_id=%s request_id=%s",
-            "bill by hand" if job_id is not None
-                else "result not delivered (do not bill)",
-            type(e).__name__, job_id, b_name, b_request_id, resources,
-            user["id"], f_req["request_id"])
+            "not written" if failed else "may not have been written",
+            action, type(e).__name__, job_id, b_name, b_request_id,
+            resources, user["id"], f_req["request_id"])
         raise
     f_req.app.logger.info("Client used: %s for a conversion with %s",
         ", ".join("%s=%s" % item for item in resources.items()), b_name)
