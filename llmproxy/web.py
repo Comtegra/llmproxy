@@ -13,7 +13,7 @@ import re
 import aiohttp.web
 import yarl
 
-from . import auth, billing, errors, files, proxy
+from . import auth, billing, errors, files, metrics, proxy
 
 BACKEND_TYPE = "web"
 OWNER_HEADER = "X-Owner-Id"
@@ -25,6 +25,8 @@ JOB_ID_RE = re.compile(
     r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 BILLABLE_HEADERS = (("X-Billable-Pages", "web_page"),
     ("X-Billable-Queries", "web_query"))
+METRICS = {"web_page": metrics.WEB_PAGES_TOTAL,
+    "web_query": metrics.WEB_QUERIES_TOTAL}
 
 
 def default_backend(app):
@@ -88,6 +90,8 @@ async def bill(f_req, user, b_name, resources):
     if resources:
         await billing.record(f_req, user, resources)
         f_req.app.logger.info("Client used: %s of %s", resources, b_name)
+        for product, quantity in resources.items():
+            METRICS[product.rsplit("/", 1)[1]].labels(b_name).inc(quantity)
 
 
 def drop_model(body):

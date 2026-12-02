@@ -1,6 +1,6 @@
 from llmproxy import config
 
-from .test_proxy import LLMProxyAppTestCase
+from .test_proxy import LLMProxyAppTestCase, _parse_metrics
 from . import mockbackend
 
 AUTH = {"Authorization": "Bearer mytoken"}
@@ -53,6 +53,22 @@ class TestWeb(LLMProxyAppTestCase):
         self.assertListEqual(events, [
             {"product": "myweb/cpu/web_page", "quantity": 2},
             {"product": "myweb/cpu/web_query", "quantity": 1}])
+
+    async def metric(self, name):
+        async with self.client.get("/metrics") as res:
+            parsed = _parse_metrics(await res.text())
+        for line in parsed.get(name, []):
+            if 'model="myweb"' in line:
+                return float(line.rsplit(" ", 1)[1])
+        return 0.0
+
+    async def test_billed_units_are_counted_in_metrics(self):
+        pages = await self.metric("llmproxy_web_pages_total")
+        queries = await self.metric("llmproxy_web_queries_total")
+        await self.post("search", {"query": "x"})
+        await self.post("scrape", {"url": "https://a.example"})
+        self.assertEqual(await self.metric("llmproxy_web_pages_total") - pages, 3)
+        self.assertEqual(await self.metric("llmproxy_web_queries_total") - queries, 1)
 
     async def test_map_bills_a_query(self):
         status, _ = await self.post("map", {"url": "https://a.example"})

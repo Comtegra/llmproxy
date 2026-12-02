@@ -141,6 +141,20 @@ SPEECH_CHARACTERS_TOTAL = prometheus_client.Counter(
     registry=_REGISTRY,
 )
 
+WEB_PAGES_TOTAL = prometheus_client.Counter(
+    "llmproxy_web_pages_total",
+    "Total web pages billed (scrape, search results, crawl).",
+    labelnames=("model",),
+    registry=_REGISTRY,
+)
+
+WEB_QUERIES_TOTAL = prometheus_client.Counter(
+    "llmproxy_web_queries_total",
+    "Total web searches and maps billed.",
+    labelnames=("model",),
+    registry=_REGISTRY,
+)
+
 FILE_CONVERSIONS_TOTAL = prometheus_client.Counter(
     "llmproxy_file_conversions_total",
     "Total PDF pages converted to Markdown.",
