@@ -248,17 +248,18 @@ vision_models = ["gemma-3-27b", "qwen2.5-vl-72b"]  # chat backends; first = defa
 
 Each entry must be a `chat` backend with a `device`. Without `vision_models`
 the vision options are a `400`. A model outside the list, an unknown
-`ocr_engine`, `read_images` with `ocr_engine=vision`, a bad boolean or a
-field given twice is a `400` before the backend is called. Any API key may
+`ocr_engine`, `read_images` with `ocr_engine=vision`, a bad boolean, or
+`ocr_engine`, `read_images` or `vision_model` given twice is a `400` before
+the backend is called. Any API key may
 use any listed model, as on `/v1/chat/completions`. The proxy always sends
 `ocr_engine` and `read_images` to the backend, and `vision_model` whenever a
 vision model runs, so the backend's own defaults never decide what is billed.
 
 The file-processor calls the vision model through this proxy with its own
 service key and reports what it used in the completed result:
-`ocr_engine` and `vision_usage` (`null`, or `{model, prompt_tokens,
-completion_tokens, requests, unmetered_requests}`, the sum over the calls
-that got an answer). When the result is delivered (the synchronous answer,
+`ocr_engine` and `vision_usage` (`null` when no vision model ran, or
+`{model, prompt_tokens, completion_tokens, requests, unmetered_requests}`,
+all five required, the sum over the calls that got an answer). When the result is delivered (the synchronous answer,
 or the first pickup of a background conversion), the client's key gets one
 billing record:
 
@@ -272,9 +273,10 @@ them (`page_count`, `vision_usage`, `delivery_claimed`) are dropped. A
 result is not delivered (`502`, and an error log line `cannot bill it` with
 the key id, request id, pages and usage for billing by hand) when:
 `vision_usage.model` is not in `vision_models` (also after a reload removed
-it), `unmetered_requests` > 0, `vision_usage` is malformed, `ocr_engine` is
-`vision` without `vision_usage` or without tokens, or `ocr_engine` is
-unknown. On the synchronous path the answer must also match the request (the
+it), `unmetered_requests` > 0, `vision_usage` is malformed or missing a
+field, `ocr_engine` is reported without the `vision_usage` key, `ocr_engine`
+is `vision` without `vision_usage` or without tokens, `ocr_engine` is
+unknown, or a quantity (pages or tokens) is above 2^53. On the synchronous path the answer must also match the request (the
 engine, the model, and an older file-processor that does not report
 `ocr_engine` cannot serve vision OCR). A poll does not know what was ordered
 and checks the answer alone. A refused poll does not spend the delivery
