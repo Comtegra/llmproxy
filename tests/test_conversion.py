@@ -1034,3 +1034,26 @@ class TestFilesConfig(unittest.TestCase):
             with self.subTest(files=files_cfg), \
                     self.assertRaises(config.ConfigError):
                 config.validate({"files": files_cfg})
+
+    VISION_BACKENDS = {"gemma": {"type": "chat", "device": "a5000"},
+        "qwen": {"type": "chat", "device": "a5000"},
+        "nodevice": {"type": "chat"},
+        "emb": {"type": "embedding", "device": "a5000"}}
+
+    def validate_vision(self, models):
+        config.validate({"files": {"vision_models": models},
+            "backends": copy.deepcopy(self.VISION_BACKENDS)})
+
+    def test_vision_models(self):
+        self.validate_vision(["gemma", "qwen"])
+        self.validate_vision([])
+        config.validate({"files": {"vision_models": ["gemma"],
+            "max_polls_in_flight": 2},
+            "backends": copy.deepcopy(self.VISION_BACKENDS)})
+        # Each must be a chat backend with a device: its tokens are billed
+        # as that model's chat products.
+        for models in ("gemma", ["gemma", "gemma"], ["nope"], ["emb"],
+                ["nodevice"], [1], [""], [["gemma"]], {"gemma": "gemma"}):
+            with self.subTest(models=models), \
+                    self.assertRaises(config.ConfigError):
+                self.validate_vision(models)
