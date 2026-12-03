@@ -453,6 +453,8 @@ def create_app():
     app["web_calls"] = []
     app["web_jobs"] = {}
     app["web_control"] = {}
+    app["speech_calls"] = []
+    app["speech_control"] = {}
     app.add_routes([
         aiohttp.web.post("/v1/systemone", decision),
         aiohttp.web.get("/health", health),
@@ -462,6 +464,10 @@ def create_app():
         aiohttp.web.post("/v1/completions", chat),
         aiohttp.web.post("/v1/embeddings", embeddings),
         aiohttp.web.post("/v1/audio/transcriptions", transcriptions),
+        aiohttp.web.post("/v1/audio/speech", speech),
+        aiohttp.web.get("/v1/voices", voices),
+        aiohttp.web.get("/v1/voices/{id}", voices),
+        aiohttp.web.get("/v1/voices/{id}/preview", voice_preview),
         aiohttp.web.get("/v1/realtime", ws_realtime),
         aiohttp.web.post("/v1/messages", messages),
         aiohttp.web.post("/v1/responses", responses),
@@ -477,6 +483,37 @@ def create_app():
         aiohttp.web.delete("/v2/crawl/{id}", web_crawl_job),
     ])
     return app
+
+
+SPEECH_AUDIO = b"RIFF" + bytes(300 * 1024)
+
+
+async def speech(req):
+    body = await req.json()
+    req.app["speech_calls"].append((body, dict(req.headers)))
+    if (status := req.app["speech_control"].get("status")) is not None:
+        return aiohttp.web.json_response(
+            {"error": {"message": "boom"}}, status=status)
+    return aiohttp.web.Response(body=SPEECH_AUDIO,
+        content_type="audio/" + body["response_format"])
+
+
+VOICE = {"voice_id": "abc123", "name": "Adam",
+    "preview_url": "/v1/voices/abc123/preview"}
+
+
+async def voices(req):
+    req.app["speech_calls"].append((None, dict(req.headers)))
+    if "id" not in req.match_info:
+        return aiohttp.web.json_response({"voices": [dict(VOICE)]})
+    if req.match_info["id"] != VOICE["voice_id"]:
+        return aiohttp.web.json_response({"error": {"message": "no"}}, status=404)
+    return aiohttp.web.json_response(dict(VOICE))
+
+
+async def voice_preview(req):
+    req.app["speech_calls"].append((dict(req.query), dict(req.headers)))
+    return aiohttp.web.Response(body=b"OggS" + bytes(100), content_type="audio/ogg")
 
 
 WEB_JOB = "01a22cf1-0000-7000-8000-000000000001"

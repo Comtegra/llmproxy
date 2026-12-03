@@ -13,7 +13,8 @@ import yarl
 
 from . import (
     audio, auth, budget, chat, config, decision_openai, decisions, embeddings,
-    files, health, messages, metrics, ratelimit, realtime, responses, web,
+    files, health, messages, metrics, ratelimit, realtime, responses, speech,
+    web,
 )
 from .db import DatabaseError, shutdown_all
 
@@ -175,6 +176,10 @@ async def create_app(cfg):
         aiohttp.web.get("/v1/models/{id}", chat.model),
         aiohttp.web.post("/v1/embeddings", embeddings.embeddings),
         aiohttp.web.post("/v1/audio/transcriptions", audio.transcriptions),
+        aiohttp.web.post("/v1/audio/speech", speech.speech),
+        aiohttp.web.get("/v1/audio/voices", speech.voices),
+        aiohttp.web.get("/v1/audio/voices/{id:[A-Za-z0-9]+}", speech.voices),
+        aiohttp.web.get("/v1/audio/voices/{id:[A-Za-z0-9]+}/preview", speech.voices),
         aiohttp.web.get("/v1/realtime", realtime.realtime),
         aiohttp.web.post("/v1/files/convert", files.convert),
         # No HEAD: a poll may claim and bill the result, which a HEAD (no

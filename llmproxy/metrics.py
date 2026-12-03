@@ -134,6 +134,13 @@ AUDIO_SECONDS_TOTAL = prometheus_client.Counter(
     registry=_REGISTRY,
 )
 
+SPEECH_CHARACTERS_TOTAL = prometheus_client.Counter(
+    "llmproxy_speech_characters_total",
+    "Total characters of text synthesized to speech.",
+    labelnames=("model",),
+    registry=_REGISTRY,
+)
+
 FILE_CONVERSIONS_TOTAL = prometheus_client.Counter(
     "llmproxy_file_conversions_total",
     "Total PDF pages converted to Markdown.",

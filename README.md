@@ -273,6 +273,45 @@ a crawl `prompt`), whose tokens could not be billed to the caller; clients
 scrape Markdown and process it with `/v1/chat/completions` instead. The proxy
 passes these `400`s through unbilled.
 
+## Text to speech (/v1/audio/speech)
+
+`POST /v1/audio/speech` takes the OpenAI Audio Speech body (`input`, `voice`,
+`speed`, `response_format`) and forwards it, extra fields such as `lang`
+included, to a backend of `type = "speech"`. With exactly one such backend
+configured `model` may be omitted; the backend's `model` setting replaces it
+in the forwarded body. The audio is streamed back with `X-AI-Generated: true`.
+
+The proxy answers `400` without reaching the backend when `input` is missing,
+blank or longer than 4096 characters, or `response_format` is not `wav`
+(the default), `flac` or `ogg`.
+
+Billing: one ONEOFF event `{backend}/{device}/speak` per request, quantity =
+characters of the client's `input`. It is recorded when the backend answers
+`200` (the synthesis is finished by then), so a client that stops reading the
+audio is still billed; backend errors are not billed.
+
+The voice routes need no API key and are forwarded to the backend:
+
+| Proxy | Backend | Answer |
+|---|---|---|
+| `GET /v1/audio/voices` | `GET /v1/voices` | `{"voices": [{"voice_id", "name", "gender", "preview_url"}]}` |
+| `GET /v1/audio/voices/{id}` | `GET /v1/voices/{id}` | one voice |
+| `GET /v1/audio/voices/{id}/preview` | `GET /v1/voices/{id}/preview` | a short sample; `lang` and `format` query parameters pass through |
+
+`preview_url` is rewritten to the proxy's route. Samples are synthesized once
+and cached by the backend, so the open routes cost no GPU time per call.
+
+```toml
+[backends.supertonic]
+url = "https://supertonic.example.cgc-krk-01.comtegra.cloud"
+token = "APP_TOKEN"        # the backend's endpoint key (bearer)
+device = "a5000"           # billed product: supertonic/a5000/speak
+type = "speech"
+model = "supertonic-3"     # the model id the backend expects
+timeout = 120
+health_path = "v1/health"
+```
+
 ## Realtime transcription (/v1/realtime)
 
 `GET /v1/realtime` upgrades to a WebSocket and proxies a realtime
@@ -372,6 +411,7 @@ path = "/metrics"     # path under which metrics are served
 | `llmproxy_tokens_total` | Counter | `model`, `type` | Tokens processed (prompt, completion, embedding) |
 | `llmproxy_audio_seconds_total` | Counter | `model` | Seconds of audio transcribed |
 | `llmproxy_file_conversions_total` | Counter | `model` | PDF pages converted to Markdown |
+| `llmproxy_speech_characters_total` | Counter | `model` | Characters of text synthesized to speech |
 | `llmproxy_user_requests_total` | Counter | `user`, `model` | Admitted requests per user (api-key comment, else key id) and model |
 | `llmproxy_user_active_requests` | Gauge | `user`, `model` | In-flight requests per user and model — non-zero series are who is connected right now |
 
@@ -693,6 +733,8 @@ Endpoint coverage:
   from the input audio (the Art. 50(2) carve-out for output that does not
   substantially alter the input), and the `verbose_json` body is forwarded
   byte-for-byte.
+* `/v1/audio/speech` -- header only. The audio is fully generated, but the
+  body is binary, so there is no JSON field to carry the marking.
 * `/v1/files/convert` -- header only. Converted Markdown is derived from the
   uploaded PDF; Marker's JSON body (including any provenance object) is
   forwarded unchanged. The same holds for a completed background conversion
