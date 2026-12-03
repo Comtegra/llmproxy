@@ -414,6 +414,11 @@ path = "/metrics"     # path under which metrics are served
 | `llmproxy_speech_characters_total` | Counter | `model` | Characters of text synthesized to speech |
 | `llmproxy_user_requests_total` | Counter | `user`, `model` | Admitted requests per user (api-key comment, else key id) and model |
 | `llmproxy_user_active_requests` | Gauge | `user`, `model` | In-flight requests per user and model — non-zero series are who is connected right now |
+| `llmproxy_db_up` | Gauge | — | 1 if the last database health check succeeded, 0 otherwise (see [Database outages](#database-outages)) |
+| `llmproxy_billing_writes_failed_total` | Counter | — | Billing writes that failed in-request (then buffered, or lost if buffering failed too) |
+| `llmproxy_billing_buffer_size` | Gauge | — | Billing records waiting in the shared buffer directory; aggregate with `max()` |
+| `llmproxy_billing_buffer_replayed_total` | Counter | — | Buffered billing records written to MongoDB (or found already there) |
+| `llmproxy_billing_buffer_corrupt_total` | Counter | — | Buffered billing files that could not be parsed and were renamed to `*.corrupt` |
 
 ### Quick start (Kubernetes + Prometheus Operator)
 
@@ -617,6 +622,77 @@ db.getSiblingDB("cgc").createUser({
   ],
 });
 ```
+
+## Database outages
+
+A MongoDB outage (for example its pod being moved during a node drain) does
+not kill the proxy.
+
+**Startup.** The proxy retries the database with exponential backoff (1 s up
+to 30 s) for `db.startup_timeout` seconds (default 300) and only then exits
+with an error, so a wrong URI still fails loudly. MongoDB clients use
+`serverSelectionTimeoutMS=5000` unless the URI sets it.
+
+**While running.** A background task pings MongoDB every
+`db.health_interval` seconds (default 5). While a ping fails:
+
+* `GET /readyz` returns 503 (200 otherwise), so a readiness probe takes the
+  pod out of the Service without restarting it;
+* every `/v1/*` request is rejected with 503 and `Retry-After: 5` before it
+  reaches a backend, so no traffic is served that cannot be billed. `/readyz`
+  and `/metrics` are never blocked;
+* an API-key lookup that misses the auth cache returns 503.
+
+In Kubernetes, point the readiness probe and a startup probe at `/readyz`.
+Keep the startup probe window (`periodSeconds` x `failureThreshold`) longer
+than `db.startup_timeout`, and keep liveness on `/metrics` so a database
+outage never restarts the container.
+
+```toml
+[db]
+uri = "mongodb://..."
+startup_timeout = 300  # seconds to wait for the database at startup
+health_interval = 5    # seconds between health pings (MongoDB only)
+```
+
+### Billing buffer
+
+Billing is written after the response: for streams the client already has
+every chunk. If that write fails, the record cannot be refused, only lost or
+kept. With the optional `[billing_buffer]` table it is kept:
+
+1. Every billing document gets its `_id` from the proxy, so writing the same
+   record twice is harmless: a duplicate `_id` means it is already stored.
+2. A failed write is retried once (or skipped when the health monitor
+   already marks MongoDB down). The full document is then written to
+   `<dir>/<_id>.json` (fsync'ed, atomic rename) and logged at CRITICAL, and
+   the request completes normally.
+3. A background task inserts buffered records every `replay_interval`
+   seconds once MongoDB is back, and deletes each file after the insert.
+   A file that cannot be parsed is renamed to `*.corrupt` for manual
+   recovery.
+
+```toml
+[billing_buffer]
+dir = "/var/lib/llmproxy/billing-buffer"
+replay_interval = 10  # seconds between replay passes
+```
+
+**Without `[billing_buffer]`, or if writing to the buffer fails too** (for
+example a full disk), a failed billing write still kills the worker, as it
+always did.
+
+In Kubernetes, `dir` must be a volume shared by all replicas (a
+ReadWriteMany PVC). A rescheduled pod gets a new name, so a per-pod directory
+would strand its records. Every replica replays the whole directory, and the
+`_id` makes that safe without locking. An `emptyDir` is lost exactly when the
+pod is moved, which is usually when MongoDB is moved too. The directory must
+be writable at startup or the proxy refuses to start. The MongoDB user needs
+no extra privileges: the buffer only uses `insert`.
+
+Watch `llmproxy_billing_buffer_size` (records waiting; every replica reports
+the same shared total, so aggregate with `max()`) and
+`llmproxy_billing_writes_failed_total`.
 
 ## Authentication
 
