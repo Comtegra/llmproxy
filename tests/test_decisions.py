@@ -158,6 +158,13 @@ class TestDecisions(LLMProxyAppTestCase):
         self.assertEqual([x["quantity"] for x in await self.get_events()], [880, 0])
         self.assertEqual(self.backend.app["paths"].count("/v1/systemone"), 1)
 
+    async def test_provenance_disabled(self):
+        self.app["config"]["provenance"] = {"enabled": False}
+        res = await self.post()
+        self.assertEqual(res.status, 200, await res.text())
+        self.assertNotIn("X-AI-Generated", res.headers)
+        self.assertEqual(list(await res.json()), ["model", "answers", "usage"])
+
     async def test_backend_token_and_catalog(self):
         self.backend_config["token"] = "upstream-secret"
         self.assertEqual((await self.post()).status, 200)
@@ -187,8 +194,12 @@ class TestDecisions(LLMProxyAppTestCase):
         response = await self.post(path="/v1/systemone")
         self.assertEqual(response.status, 200)
         text = await response.text()
-        self.assertEqual(json.loads(text), json.loads(raw) | {"model": "basal-20-max"})
-        self.assertEqual(list(json.loads(text)), ["model", "answers", "usage", "backend_metadata"])
+        body = json.loads(text)
+        self.assertEqual(body.pop("provenance")["model_id"], "basal-20-max")
+        self.assertEqual(body, json.loads(raw) | {"model": "basal-20-max"})
+        # Provenance is appended; the backend's key order is kept.
+        self.assertEqual(list(json.loads(text)),
+            ["model", "answers", "usage", "backend_metadata", "provenance"])
         self.assertIn('"confidence":0.749313235282898', text)
         self.assertIn("zażółć", text)
         self.assertNotIn("Remek", text)
@@ -233,7 +244,9 @@ class TestDecisions(LLMProxyAppTestCase):
                 for path in ("/v1/systemone",):
                     res = await self.post({"model": "other-decision", "document": "Synthetic"}, path=path)
                     self.assertEqual(res.status, 200, await res.text())
-                    self.assertEqual(await res.json(), {"value": "yes", "tokens": 12})
+                    data = await res.json()
+                    self.assertEqual(data.pop("provenance")["model_id"], "other-decision")
+                    self.assertEqual(data, {"value": "yes", "tokens": 12})
                 res = await self.post({"model": "other-decision", "input": "Synthetic",
                     "questions": [{"type": "predicate", "instructions": "Yes?"}]}, path="/v1/decisions")
                 self.assertEqual(res.status, 400)
@@ -413,7 +426,9 @@ class TestDecisions(LLMProxyAppTestCase):
             "usage": {"input_tokens": 880, "output_tokens": 0, "branches": 7,
                 "longest_prompt_tokens": 115, "latency_ms": 12.3}}
         self.control["response"] = data
-        self.assertEqual(await (await self.post(body)).json(), data | {"model": "basal-20-max"})
+        result = await (await self.post(body)).json()
+        self.assertIs(result.pop("provenance")["ai_generated"], True)
+        self.assertEqual(result, data | {"model": "basal-20-max"})
         self.assertEqual(self.calls[0][0], {k: v for k, v in body.items() if k != "model"})
         self.assertEqual(len(await self.get_events()), 2)
 

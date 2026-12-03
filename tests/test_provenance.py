@@ -11,6 +11,7 @@ import aiohttp
 
 from llmproxy import provenance
 
+from tests import test_decision_openai, test_decisions
 from tests.test_proxy import LLMProxyAppTestCase
 
 
@@ -121,7 +122,7 @@ class TestProvenanceMark(unittest.TestCase):
 
 
 class TestProvenanceRoutes(LLMProxyAppTestCase):
-    async def _marked_nonstream(self, path, body):
+    async def _marked_nonstream(self, path, body, model_id="mymodel"):
         req = self.client.request("POST", path, headers=AUTH, json=body)
         async with req as res:
             self.assertEqual(res.status, 200)
@@ -132,9 +133,26 @@ class TestProvenanceRoutes(LLMProxyAppTestCase):
             data = await res.json()
         p = data["provenance"]
         self.assertIs(p["ai_generated"], True)
-        self.assertEqual(p["model_id"], "mymodel")
+        self.assertEqual(p["model_id"], model_id)
         self.assertEqual(p["request_id"], request_id)
         return data
+
+    def _decision_backend(self):
+        self.app["config"]["backends"]["basal-20-max"] = {
+            "type": "decision", "url": str(self.backend.make_url("")).rstrip("/"),
+            "model": "Remek/basal-2.0-max-GGUF", "device": "a5000", "timeout": 5}
+
+    async def test_native_decision_marked(self):
+        self._decision_backend()
+        await self._marked_nonstream("/v1/systemone",
+            test_decisions.payload(), "basal-20-max")
+
+    async def test_openai_decision_marked(self):
+        self._decision_backend()
+        self.backend.app["decision_control"]["response"] = (
+            test_decision_openai.backend_response())
+        await self._marked_nonstream("/v1/decisions",
+            test_decision_openai.payload(), "basal-20-max")
 
     async def test_chat_nonstream_marked(self):
         data = await self._marked_nonstream("/v1/chat/completions",

@@ -55,9 +55,10 @@ http_origin = "*"
 #max_poll_response_bytes = 134217728  # 128 MiB (Markdown + base64 images)
 
 # EU AI Act Art. 50(2) provenance marking. Generative responses (chat,
-# completions, messages, responses) carry an "X-AI-Generated: true" header;
-# non-streaming ones additionally get a machine-readable top-level
-# "provenance" object (SSE streams are forwarded byte-for-byte, header only).
+# completions, messages, responses, decisions) carry an
+# "X-AI-Generated: true" header; non-streaming ones additionally get a
+# machine-readable top-level "provenance" object (SSE streams are forwarded
+# byte-for-byte, header only).
 # Errors, /v1/models and /v1/embeddings are never marked; transcriptions and
 # file conversions get the header only. Reloaded on SIGHUP -- set enabled =
 # false as the emergency kill switch if a client's strict JSON parser rejects

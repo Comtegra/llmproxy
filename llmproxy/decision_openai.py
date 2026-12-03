@@ -166,14 +166,14 @@ def render(request, alias, result, specs):
                 probabilities=[{"label": label, "value": j, "probability": probabilities[key]}
                     for j, (key, label) in enumerate(zip(keys, spec.values))])
         answers.append(answer)
-    return aiohttp.web.json_response({"model": alias, "answers": answers,
+    return {"model": alias, "answers": answers,
         "usage": {"input_tokens": result.usage.input_tokens,
             # These counters describe separately accounted tokens, not physical
             # cache hits. Basal supplies only aggregate input/output usage.
             "input_tokens_details": {"cached_tokens": 0, "cache_write_tokens": 0},
             "output_tokens": result.usage.output_tokens,
             "output_tokens_details": {"reasoning_tokens": 0},
-            "total_tokens": result.usage.input_tokens + result.usage.output_tokens}})
+            "total_tokens": result.usage.input_tokens + result.usage.output_tokens}}
 
 
 async def decide(request):

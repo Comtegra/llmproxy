@@ -657,8 +657,8 @@ responses at the point of generation:
 * Every generative response (streaming and non-streaming) carries the
   `X-AI-Generated: true` header.
 * Non-streaming responses of `/v1/chat/completions`, `/v1/completions`,
-  `/v1/messages` and `/v1/responses` additionally carry a machine-readable
-  top-level `provenance` object:
+  `/v1/messages`, `/v1/responses`, `/v1/systemone` and `/v1/decisions`
+  additionally carry a machine-readable top-level `provenance` object:
 
 ```json
 "provenance": {
@@ -698,6 +698,10 @@ Endpoint coverage:
   forwarded unchanged. The same holds for a completed background conversion
   picked up through `GET /v1/files/convert/{id}` (Marker's provenance object
   is passed through as the `provenance` field).
+* `/v1/systemone`, `/v1/decisions` -- body field + header. On
+  `/v1/systemone` the backend's native answer is otherwise unchanged (only
+  `model` names the alias); a non-object body from another adapter keeps its
+  bytes and gets the header only.
 * `/v1/embeddings`, `/v1/models`, error responses -- never marked: vectors,
   metadata and errors are not synthetic content.
 
