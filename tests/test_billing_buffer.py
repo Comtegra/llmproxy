@@ -135,20 +135,29 @@ class TestRecord(_TmpDir):
         self.assertEqual(
             billing_buffer.BILLING_WRITES_FAILED_TOTAL._value.get(), before + 1)
 
-    async def test_known_down_database_skips_retries(self):
+    async def test_known_down_database_goes_straight_to_buffer(self):
+        # No write attempt at all: it would only stall the handler for
+        # serverSelectionTimeoutMS before buffering anyway.
         fake = self._db(DatabaseError("down"))
+        before = billing_buffer.BILLING_WRITES_FAILED_TOTAL._value.get()
         with mock.patch("llmproxy.billing.get_db",
-                mock.AsyncMock(return_value=fake)):
+                mock.AsyncMock(return_value=fake)) as get_db:
             await billing.record(_req(self.buffer, healthy=False), _user(),
                 {"x": 1})
-        self.assertEqual(fake.billing_document_insert.await_count, 1)
+        get_db.assert_not_awaited()
+        fake.billing_document_insert.assert_not_awaited()
         self.assertEqual(len(self.buffer.pending()), 1)
+        self.assertEqual(
+            billing_buffer.BILLING_WRITES_FAILED_TOTAL._value.get(), before + 1)
 
     async def test_connect_error_is_buffered(self):
-        with mock.patch("llmproxy.billing.get_db",
-                mock.AsyncMock(side_effect=DatabaseError("no client"))):
-            await billing.record(_req(self.buffer, healthy=False), _user(),
+        # Monitor still says healthy, so the write is attempted (and retried)
+        # and the connect error itself must lead to the buffer.
+        get_db = mock.AsyncMock(side_effect=DatabaseError("no client"))
+        with mock.patch("llmproxy.billing.get_db", get_db),                 mock.patch("llmproxy.billing.asyncio.sleep", mock.AsyncMock()):
+            await billing.record(_req(self.buffer, healthy=True), _user(),
                 {"x": 1})
+        self.assertEqual(get_db.await_count, 2)
         self.assertEqual(len(self.buffer.pending()), 1)
 
     async def test_buffer_failure_is_fatal(self):
@@ -167,6 +176,9 @@ class TestRecord(_TmpDir):
             with self.assertRaises(aiohttp.web.GracefulExit):
                 await billing.record(_req(None, healthy=False), _user(),
                     {"x": 1})
+        # Without a buffer the only alternative is exiting, so the write is
+        # still attempted even when the monitor says the database is down.
+        self.assertEqual(fake.billing_document_insert.await_count, 1)
 
 
 class TestReplay(_TmpDir):
