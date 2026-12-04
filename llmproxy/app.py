@@ -12,9 +12,9 @@ import aiohttp.web
 import yarl
 
 from . import (
-    audio, auth, budget, chat, config, decision_openai, decisions, embeddings,
-    files, health, messages, metrics, ratelimit, realtime, responses, speech,
-    web,
+    audio, auth, billing_buffer, budget, chat, config, decision_openai,
+    decisions, embeddings, files, health, messages, metrics, ratelimit,
+    realtime, responses, speech, web,
 )
 from .db import DatabaseError, shutdown_all
 
@@ -220,8 +220,21 @@ async def create_app(cfg):
     app["config"] = cfg
     app["db_state"] = health.DbState()
 
+    # Checked before waiting for the database: a missing or read-only buffer
+    # volume is a deploy error and must fail fast, not after the DB wait.
+    if bb_cfg := cfg.get("billing_buffer"):
+        buffer = billing_buffer.BillingBuffer(bb_cfg["dir"])
+        try:
+            buffer.check()
+        except OSError as e:
+            raise config.ConfigError("billing_buffer.dir %r is not writable: "
+                "%s" % (bb_cfg["dir"], e)) from e
+        app["billing_buffer"] = buffer
+
     await health.check_db(app)
     app.cleanup_ctx.append(health.monitor_ctx)
+    if "billing_buffer" in app and cfg["db"]["uri"].startswith("mongodb://"):
+        app.cleanup_ctx.append(billing_buffer.replayer_ctx)
 
     timeout = aiohttp.ClientTimeout(
         connect=app["config"]["timeout_connect"],

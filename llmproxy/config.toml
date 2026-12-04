@@ -97,6 +97,19 @@ uri = "sqlite://db.sqlite"
 # Retry-After instead of being served unbilled.
 #health_interval = 5
 
+# Durable buffer for billing records whose MongoDB write failed (MongoDB only).
+# Without this table a failed billing write kills the worker (fail loud). With
+# it, the record (full document, client-assigned _id) is fsync'ed to a file in
+# `dir` and a background task inserts it once MongoDB is back; duplicates are
+# impossible thanks to the _id. In Kubernetes `dir` must be a volume SHARED by
+# all replicas (RWX PVC): pods get new names after a reschedule and every
+# replica replays the whole directory. The directory must be writable at
+# startup or the proxy refuses to start. Watch llmproxy_billing_buffer_size
+# and llmproxy_billing_writes_failed_total.
+#[billing_buffer]
+#dir = "/var/lib/llmproxy/billing-buffer"
+#replay_interval = 10  # seconds between replay passes
+
 # Backend definitions
 # One backend = one model, selected by the request's `model` field. The backend
 # NAME (e.g. [backends.llama3-8b]) is what clients send as "model" and what

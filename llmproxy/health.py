@@ -72,7 +72,7 @@ class DbState:
         self.healthy = False
 
 
-def _healthy(app):
+def is_healthy(app):
     state = app.get("db_state")
     return state is not None and state.healthy
 
@@ -135,7 +135,7 @@ async def _monitor(app):
         try:
             await _ping(uri)
         except DatabaseError as e:
-            if _healthy(app):
+            if is_healthy(app):
                 logger.error("Database became unreachable, rejecting API "
                     "requests with 503: %s", e)
             _set_healthy(app, False)
@@ -145,7 +145,7 @@ async def _monitor(app):
             logger.exception("Database health check failed unexpectedly")
             _set_healthy(app, False)
         else:
-            if not _healthy(app):
+            if not is_healthy(app):
                 logger.warning("Database reachable again, accepting API "
                     "requests")
             _set_healthy(app, True)
@@ -169,7 +169,7 @@ async def monitor_ctx(app):
 
 
 async def readyz(req):
-    if _healthy(req.app):
+    if is_healthy(req.app):
         return aiohttp.web.Response(text="ok")
     raise aiohttp.web.HTTPServiceUnavailable(text="database unreachable",
         headers={"Retry-After": str(RETRY_AFTER)})
@@ -185,6 +185,6 @@ def unavailable(req, message="Service temporarily unavailable: database "
 
 @aiohttp.web.middleware
 async def require_db(req, handler):
-    if req.path.startswith(GATED_PREFIX) and not _healthy(req.app):
+    if req.path.startswith(GATED_PREFIX) and not is_healthy(req.app):
         raise unavailable(req)
     return await handler(req)
