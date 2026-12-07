@@ -83,15 +83,11 @@ async def _read_body(f_req):
         traceback.clear_frames(e.__traceback__)
         if not _is_malformed_body(e):
             raise
-        # Truncated: aiohttp's message can quote a whole line of the body.
-        if f_req.path in ("/v1/systemone", "/v1/decisions", "/v1/chat/completions"):
-            f_req.app.logger.info(
-                "Malformed decision request: request_id=%s error_type=%s at %s",
-                f_req["request_id"], type(e).__name__, _raised_at(e))
-        else:
-            f_req.app.logger.info(
-                "Malformed request body: request_id=%s error=%.200r at %s",
-                f_req["request_id"], e, _raised_at(e))
+        # Only the error type: aiohttp's message can quote a whole line of
+        # the body, i.e. the client's prompt or file.
+        f_req.app.logger.info(
+            "Malformed request body: request_id=%s error_type=%s at %s",
+            f_req["request_id"], type(e).__name__, _raised_at(e))
         if multipart:
             message = "Malformed multipart/form-data body."
         elif isinstance(e, json.JSONDecodeError):
@@ -288,12 +284,16 @@ def backend_errors(f_req, b_name):
 
 
 async def check_response(app, b_name, b_res, expected_status=200,
-        request_id=None, *, max_bytes=None, log_body=True):
+        request_id=None, *, max_bytes=None, map_context_length=True):
     """Raise on backend responses that don't match the expected status.
 
     4xx errors are forwarded as-is (client errors from the backend).
     Everything else (5xx, unexpected 2xx/3xx) is masked with a generic 502
-    to avoid leaking internals or parsing unexpected response bodies.
+    to avoid leaking internals or parsing unexpected response bodies; with
+    ``map_context_length`` a 5xx that reads as a context-length error is a
+    422 instead.
+
+    The body is never logged: backends quote the prompt in their errors.
     """
     if b_res.status == expected_status:
         return
@@ -302,9 +302,8 @@ async def check_response(app, b_name, b_res, expected_status=200,
 
     app.logger.error(
         'Backend "%s" unexpected status: request_id=%s status=%d '
-        'content_type=%s body_len=%d body_preview=%s',
-        b_name, request_id, b_res.status, b_res.content_type, len(body),
-        body[:1024].decode("utf-8", errors="replace") if log_body else "[omitted]")
+        'content_type=%s body_len=%d',
+        b_name, request_id, b_res.status, b_res.content_type, len(body))
 
     if 400 <= b_res.status < 500:
         exc = aiohttp.web.HTTPBadRequest(content_type=b_res.content_type)
@@ -312,7 +311,8 @@ async def check_response(app, b_name, b_res, expected_status=200,
         exc.body = body
         raise exc
 
-    if log_body and b_res.status >= 500 and looks_like_context_length_error(body):
+    if (map_context_length and b_res.status >= 500
+            and looks_like_context_length_error(body)):
         raise aiohttp.web.HTTPUnprocessableEntity(
             text=json.dumps({
                 "error": {

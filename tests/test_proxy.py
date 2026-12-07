@@ -256,6 +256,22 @@ class TestChat(LLMProxyAppTestCase):
 
         self.assertListEqual(await self.get_events(), [])
 
+    async def test_backend_error_body_is_not_logged(self):
+        # Backends quote the prompt in their errors. The client still gets
+        # the error; the log gets its status and size only.
+        body = {"model": "mymodel", "_trigger_error": "echo400",
+            "messages": [{"role": "user", "content": "private prompt text"}]}
+        req = self.client.request("POST", "/v1/chat/completions",
+            headers={"Authorization": "Bearer mytoken"}, json=body)
+
+        with self.assertLogs(self.app.logger, level="ERROR") as logs:
+            async with req as res:
+                self.assertEqual(res.status, 400)
+                data = await res.json()
+        self.assertIn("private prompt text", data["error"]["message"])
+        self.assertIn("status=400", logs.output[0])
+        self.assertNotIn("private prompt text", "\n".join(logs.output))
+
     async def test_422_forwarded(self):
         body = {"model": "mymodel", "_trigger_error": 422,
             "messages": [{"role": "user", "content": "hi"}]}
@@ -417,7 +433,7 @@ class TestChat(LLMProxyAppTestCase):
             self.assertEqual(res.status, 422)
             data = await res.json()
 
-        self.assertFalse(data.get("success", True))
+        self.assertEqual(data["error"]["code"], "conversion_failed")
         self.assertListEqual(await self.get_events(), [])
 
     async def test_file_convert_requires_file(self):
@@ -1008,6 +1024,21 @@ class TestMalformedBody(LLMProxyAppTestCase):
         [line] = [l for l in logs.output if "Malformed request body" in l]
         self.assertLess(len(line), 500)
         self.assertRegex(line, r" at multipart\.py:\d+ _read_boundary$")
+
+    async def test_malformed_body_log_has_no_body_content(self):
+        # aiohttp quotes the offending line of the body in its error; that
+        # line is the client's data, so only the error type is logged. The
+        # same on every path, not only the decision ones.
+        body = (b'--xyz\r\nContent-Disposition: form-data; name="model"\r\n'
+            b"\r\nmywhisper\r\n--xyzprivate prompt text\r\n")
+        with self.assertLogs("aiohttp.web", level="INFO") as logs:
+            req = self._raw("/v1/audio/transcriptions", body,
+                "multipart/form-data; boundary=xyz")
+            await self._assert_400(req, "/v1/audio/transcriptions")
+
+        [line] = [l for l in logs.output if "Malformed request body" in l]
+        self.assertIn("error_type=", line)
+        self.assertNotIn("private prompt text", line)
 
     async def test_parser_bug_is_not_a_400(self):
         # KeyError and IndexError are LookupErrors, but from aiohttp or json
