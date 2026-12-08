@@ -40,6 +40,8 @@ Each backend must define `type`, which decides the endpoints it is served on:
 | `realtime` | `/v1/realtime` (WebSocket) |
 | `conversion` | `/v1/files/convert` |
 | `decision` | `/v1/systemone` (native), `/v1/decisions` (OpenAI Decisions subset) |
+| `web` | `/v1/web/scrape`, `/v1/web/search`, `/v1/web/map`, `/v1/web/crawl` (see [Web search and scraping](#web-search-and-scraping-v1web)) |
+| `speech` | `/v1/audio/speech` (see [Text to speech](#text-to-speech-v1audiospeech)) |
 
 ### Decision backends
 
@@ -254,6 +256,37 @@ type = "web"
 timeout = 300                 # a scrape can render the page in a browser
 health_path = "healthz"
 ```
+
+```sh
+# Search, with the top results scraped to Markdown (billed as 1 web_query
+# plus 1 web_page per scraped result)
+curl -s https://llm.example.com/v1/web/search \
+  -H "Authorization: Bearer $KEY" -H "Content-Type: application/json" \
+  -d '{"query": "EU AI Act article 50", "limit": 3,
+       "scrapeOptions": {"formats": ["markdown"]}}'
+
+# Scrape one page
+curl -s https://llm.example.com/v1/web/scrape \
+  -H "Authorization: Bearer $KEY" -H "Content-Type: application/json" \
+  -d '{"url": "https://example.com", "formats": ["markdown"]}'
+
+# Start a crawl, then poll it with the id from the answer
+curl -s https://llm.example.com/v1/web/crawl \
+  -H "Authorization: Bearer $KEY" -H "Content-Type: application/json" \
+  -d '{"url": "https://example.com", "limit": 10}'
+# {"success": true, "id": "<uuid>",
+#  "url": "/v1/web/crawl/<uuid>"}
+
+curl -s "https://llm.example.com/v1/web/crawl/<uuid>?limit=5" \
+  -H "Authorization: Bearer $KEY"
+```
+
+All `/v1/web` routes require an API key. On the crawl status routes only the
+`skip` and `limit` query parameters are forwarded to the gateway; other
+parameters are dropped. A crawl id that is not a UUID, or a deployment
+without exactly one `web` backend, answers `404` (`code: not_found`) without
+reaching the gateway. These routes have no `HEAD`, because a `GET` of a
+completed crawl may bill it. Responses above 64 MiB are refused with `502`.
 
 Bodies carry no `model`: with exactly one `web` backend configured it is used
 by default (a `model` field, if sent, selects the backend and is not
