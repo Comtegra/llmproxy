@@ -1,5 +1,6 @@
 import datetime
 import decimal
+import json
 import unittest
 
 from llmproxy import streaming
@@ -150,6 +151,16 @@ class TestChatStreamUsage(unittest.TestCase):
             acc(c)
         self.assertEqual(acc.usage(),
             {"prompt_tokens": 3, "completion_tokens": 5})
+
+    def test_unparsable_usage_chunk_is_not_logged(self):
+        # The last chunk can carry the model's answer: log its size only.
+        acc = _ChatStreamUsage()
+        acc(b'data: {"choices":[{"delta":{"content":"private answer"}}\n\n')
+        with self.assertLogs(level="ERROR") as logs, \
+                self.assertRaises(json.JSONDecodeError):
+            acc.usage()
+        self.assertIn("reason=invalid_usage", logs.output[0])
+        self.assertNotIn("private answer", "\n".join(logs.output))
 
 
 class TestBillingDocument(unittest.TestCase):

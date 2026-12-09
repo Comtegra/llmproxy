@@ -231,6 +231,21 @@ class TestBackgroundConversion(ConversionTestCase):
             {"product": "mymarker/none/conversion", "quantity": 3},
         ])
 
+    async def test_sync_failure_returns_only_the_error_message(self):
+        # Marker answers 200 with success=false and whatever it converted so
+        # far. Like the poll path: only its error message reaches the
+        # client, and neither the body nor the document text is logged.
+        with self.assertLogs(self.app.logger, level="ERROR") as logs:
+            status, _, data = await self.submit(background=None, _fail="1")
+
+        self.assertEqual(status, 422)
+        self.assertEqual(data, {"error": {"message": "conversion failed",
+            "type": "invalid_request_error", "param": None,
+            "code": "conversion_failed"}})
+        self.assertIn("reason=conversion_failed", logs.output[0])
+        self.assertNotIn("Private document text", "\n".join(logs.output))
+        self.assertListEqual(await self.get_events(), [])
+
     async def test_poll_until_completed_then_billed_once(self):
         job_id = await self.queued(_polls="2", _pages="7")
 

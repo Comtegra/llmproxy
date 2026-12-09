@@ -30,7 +30,9 @@ class _ChatStreamUsage:
         try:
             data = json.loads(raw, parse_float=decimal.Decimal)
         except json.JSONDecodeError:
-            logging.error("Failed parsing usage information: %s", raw)
+            # Not the chunk itself: it can carry the model's answer.
+            logging.error("Failed parsing usage information: "
+                "reason=invalid_usage chunk_len=%d", len(raw))
             raise
         return data["usage"]
 

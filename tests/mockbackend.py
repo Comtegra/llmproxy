@@ -47,6 +47,13 @@ async def chat(req):
                 {"error": {"message": "Input too long",
                     "type": "invalid_request_error"}},
                 status=400)
+        if err == "echo400":
+            # Like vLLM's validation errors, quoting the client's input.
+            return aiohttp.web.json_response(
+                {"error": {"message": "Invalid prompt: %r"
+                    % b["messages"][0]["content"],
+                    "type": "invalid_request_error"}},
+                status=400)
         if err == 422:
             return aiohttp.web.json_response(
                 {"error": {"message": "Context length exceeded",
@@ -229,7 +236,9 @@ async def marker(req):
 
     if post.get("_fail"):
         return aiohttp.web.json_response(
-            {"success": False, "error": "conversion failed"},
+            # Datalab also sends what it managed to convert so far.
+            {"success": False, "error": "conversion failed",
+                "output": "# Private document text"},
             status=200)
 
     if post.get("_nested"):

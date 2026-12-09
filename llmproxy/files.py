@@ -132,6 +132,23 @@ def page_count_from_response(data):
     return pages
 
 
+def _conversion_failed(f_req, b_name, data):
+    """The 422 for a conversion Marker reported as failed.
+
+    Only Marker's ``error`` message reaches the client, as on the poll path;
+    the rest of the body (which may hold document text) is neither returned
+    nor logged.
+    """
+    f_req.app.logger.error(
+        "File-convert backend %s reported failure: request_id=%s "
+        "reason=conversion_failed", b_name, f_req["request_id"])
+    message = data.get("error") if isinstance(data, dict) else None
+    return errors.json_error(f_req, aiohttp.web.HTTPUnprocessableEntity,
+        message if isinstance(message, str) else "Conversion failed.",
+        openai_type="invalid_request_error",
+        anthropic_type="invalid_request_error", code="conversion_failed")
+
+
 _INVALID_JSON = object()
 
 
@@ -231,15 +248,7 @@ async def convert(f_req):
         # Datalab Marker returns HTTP 200 even on conversion failure, with
         # success=false. Do not bill those.
         if not isinstance(data, dict) or data.get("success") is not True:
-            app.logger.error(
-                "File-convert backend %s reported failure: request_id=%s "
-                "body_preview=%s",
-                b_name, f_req["request_id"],
-                body[:1024].decode("utf-8", errors="replace"))
-            exc = aiohttp.web.HTTPUnprocessableEntity(
-                content_type="application/json")
-            exc.body = body
-            raise exc
+            raise _conversion_failed(f_req, b_name, data)
 
         if background:
             return _accepted(f_req, user, b_name, b_cfg, data)
