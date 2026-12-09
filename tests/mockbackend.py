@@ -268,13 +268,43 @@ async def marker(req):
             payload["page_count"] = int(post.get("_pages", "1"))
         except (TypeError, ValueError):
             payload["page_count"] = 1
+    payload.update(_vision_fields(req, post))
     return aiohttp.web.json_response(payload)
+
+
+# Usage the mock reports for a document read with a vision model.
+VISION_USAGE = {"prompt_tokens": 1200, "completion_tokens": 300,
+    "requests": 3, "unmetered_requests": 0}
+
+
+def _vision_fields(req, post):
+    """ocr_engine and vision_usage of a completed answer (PLAN contract).
+
+    Only with marker_control["vision"] set, a file-processor with vision OCR;
+    without it the mock is an older one that ignores the OCR fields. Form
+    controls: `_engine_raw` / `_usage_raw` = JSON sent as ocr_engine /
+    vision_usage instead, `_usage_absent` = no vision_usage key at all.
+    """
+    if not req.app["marker_control"].get("vision"):
+        return {}
+    engine = post.get("ocr_engine", "marker")
+    usage = None
+    if engine == "vision" or post.get("read_images") == "true":
+        usage = {"model": post.get("vision_model"), **VISION_USAGE}
+    fields = {"ocr_engine": engine, "vision_usage": usage}
+    if (raw := post.get("_engine_raw")) is not None:
+        fields["ocr_engine"] = json.loads(raw)
+    if (raw := post.get("_usage_raw")) is not None:
+        fields["vision_usage"] = json.loads(raw)
+    if post.get("_usage_absent"):
+        del fields["vision_usage"]
+    return fields
 
 
 # Keys the converted text is never stored under (file-processor contract).
 MARKER_RESERVED_KEYS = {"status", "success", "images", "page_count",
     "output_format", "provenance", "delivery_claimed", "error_code", "error",
-    "request_id"}
+    "request_id", "ocr_engine", "vision_usage"}
 
 
 def _marker_queue(req, post):
@@ -304,6 +334,7 @@ def _marker_queue(req, post):
         "text": "x" * int(post["_text_size"]) if "_text_size" in post
             else post.get("_text", "# Converted\n\nhello"),
         "no_text": bool(post.get("_no_text")),
+        "vision": _vision_fields(req, post),
         "claimed": False,
     }
     return aiohttp.web.json_response({
@@ -348,6 +379,7 @@ async def marker_poll(req):
         del payload[key]
     if job["pages"] is not None:
         payload["page_count"] = job["pages"]
+    payload.update(job["vision"])
     return aiohttp.web.json_response(payload,
         headers={"X-AI-Processed": "true"})
 

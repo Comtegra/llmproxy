@@ -20,9 +20,10 @@ BACKEND_TYPES = ("chat", "embedding", "transcription", "conversion",
 DECISION_LIMITS = {"max_questions": 16, "max_branches": 64,
     "max_response_bytes": 4 * 1024 * 1024}
 
-# [files] options (positive integers), the limits on polling background file
-# conversions; defaults live in files.py.
-FILES_OPTIONS = ("max_polls_in_flight", "max_poll_response_bytes")
+# [files] options: the limits on polling background file conversions
+# (positive integers; defaults live in files.py) and vision_models.
+FILES_LIMITS = ("max_polls_in_flight", "max_poll_response_bytes")
+FILES_OPTIONS = FILES_LIMITS + ("vision_models",)
 
 
 def _validate_rate_limit(rl, prefix=""):
@@ -102,9 +103,11 @@ def validate(cfg):
     if set(files) - set(FILES_OPTIONS):
         raise ConfigError("files contains unknown options: %s" %
             ", ".join(sorted(set(files) - set(FILES_OPTIONS))))
-    for key, value in files.items():
-        if type(value) is not int or value <= 0:
+    for key in FILES_LIMITS:
+        if key in files and (type(files[key]) is not int or files[key] <= 0):
             raise ConfigError("files.%s must be a positive integer" % key)
+    _validate_vision_models(files.get("vision_models", []),
+        cfg.get("backends", {}))
 
     for name, meta in cfg.get("backends", {}).items():
         # Required: without it the proxy cannot tell which endpoints may reach
@@ -206,6 +209,26 @@ def validate(cfg):
             reserve = meta.get("reasoning", {}).get("reserve_content_tokens")
             if reserve is not None and default is not None and reserve >= default:
                 raise ConfigError('Backend "%s" reserve must be below default budget' % name)
+
+
+def _validate_vision_models(models, backends):
+    """[files] vision_models: the chat models a file conversion may use.
+
+    Their tokens are billed to the client as that model's chat products
+    (<model>/<device>/prompt and /completion), so each must be a chat backend
+    with a device, or a delivered result could not be billed.
+    """
+    if type(models) is not list or len(set(map(str, models))) != len(models):
+        raise ConfigError("files.vision_models must be a list of distinct "
+            "model names")
+    for name in models:
+        meta = backends.get(name) if type(name) is str else None
+        if type(meta) is not dict or meta.get("type") != "chat":
+            raise ConfigError('files.vision_models: "%s" is not a chat '
+                "backend" % name)
+        if type(meta.get("device")) is not str or not meta["device"].strip():
+            raise ConfigError('files.vision_models: backend "%s" device must '
+                "be a non-empty string" % name)
 
 
 def _validate_budget_options(options, prefix, global_options=False):

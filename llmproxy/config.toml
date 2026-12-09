@@ -50,9 +50,16 @@ http_origin = "*"
 # Polls have a limit of their own: each API key may have at most
 # max_polls_in_flight polls in flight (more get 429), and a poll answer from
 # the backend larger than max_poll_response_bytes is a 502. Reloaded on SIGHUP.
+#
+# vision_models: the chat backends a file conversion may use for vision OCR
+# (form fields ocr_engine=vision / read_images=true, vision_model); the first
+# is the default. Each must be a chat backend with a device: the tokens are
+# billed to the client as that model's <model>/<device>/prompt and
+# /completion. Empty or absent: vision OCR is off (400).
 #[files]
 #max_polls_in_flight = 4
 #max_poll_response_bytes = 134217728  # 128 MiB (Markdown + base64 images)
+#vision_models = ["gemma-3-27b", "qwen2.5-vl-72b"]
 
 # EU AI Act Art. 50(2) provenance marking. Generative responses (chat,
 # completions, messages, responses, decisions) carry an

@@ -532,7 +532,8 @@ class TestBackgroundConversion(ConversionTestCase):
         self.assertNotIn("hello", str(data))
         line = next(line for line in logs.output
             if "Delivery claim outcome unknown" in line)
-        for part in (job_id, "backend_request_id=%s" % rid, "pages=7",
+        for part in (job_id, "backend_request_id=%s" % rid,
+                "resources={'mymarker/none/conversion': 7}",
                 "api_key_id=myuser", "model=mymarker"):
             self.assertIn(part, line)
         self.assertListEqual(await self.get_events(), [])
@@ -729,7 +730,8 @@ class TestBackgroundConversion(ConversionTestCase):
         # stored it -- change both, then this test.
         self.assertEqual(files._RESERVED_KEYS, frozenset({"status",
             "success", "images", "page_count", "output_format", "error",
-            "error_code", "request_id", "delivery_claimed", "provenance"}))
+            "error_code", "request_id", "delivery_claimed", "provenance",
+            "ocr_engine", "vision_usage"}))
 
     async def test_reserved_output_formats_never_shadow_the_text(self):
         # Literal copy of file-processor's _RESERVED_KEYS (datalab_compat.py),
@@ -737,7 +739,8 @@ class TestBackgroundConversion(ConversionTestCase):
         # from the proxy's list would hand out e.g. the status as the text.
         for fmt in ("status", "STATUS", "success", "images", "page_count",
                 "output_format", "provenance", "delivery_claimed",
-                "error_code", "error", "request_id"):
+                "error_code", "error", "request_id", "ocr_engine",
+                "vision_usage"):
             with self.subTest(fmt=fmt):
                 job_id = await self.queued(output_format=fmt)
                 status, _, data = await self.poll(job_id)
@@ -1049,3 +1052,26 @@ class TestFilesConfig(unittest.TestCase):
             with self.subTest(files=files_cfg), \
                     self.assertRaises(config.ConfigError):
                 config.validate({"files": files_cfg})
+
+    VISION_BACKENDS = {"gemma": {"type": "chat", "device": "a5000"},
+        "qwen": {"type": "chat", "device": "a5000"},
+        "nodevice": {"type": "chat"},
+        "emb": {"type": "embedding", "device": "a5000"}}
+
+    def validate_vision(self, models):
+        config.validate({"files": {"vision_models": models},
+            "backends": copy.deepcopy(self.VISION_BACKENDS)})
+
+    def test_vision_models(self):
+        self.validate_vision(["gemma", "qwen"])
+        self.validate_vision([])
+        config.validate({"files": {"vision_models": ["gemma"],
+            "max_polls_in_flight": 2},
+            "backends": copy.deepcopy(self.VISION_BACKENDS)})
+        # Each must be a chat backend with a device: its tokens are billed
+        # as that model's chat products.
+        for models in ("gemma", ["gemma", "gemma"], ["nope"], ["emb"],
+                ["nodevice"], [1], [""], [["gemma"]], {"gemma": "gemma"}):
+            with self.subTest(models=models), \
+                    self.assertRaises(config.ConfigError):
+                self.validate_vision(models)

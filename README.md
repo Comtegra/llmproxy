@@ -25,7 +25,8 @@ idempotent.
 
 See [llmproxy/config.toml](llmproxy/config.toml) for an example configuration file.
 The program will update the list of configured backends, the rate limits
-(including the `[files]` poll limits) and the `[provenance]` settings (see
+(including the `[files]` poll limits and vision models) and the
+`[provenance]` settings (see
 [AI Act provenance marking](#eu-ai-act-provenance-marking-art-502)) from the
 config file on SIGHUP. SIGHUP also flushes the authentication cache (see
 [Authentication](#authentication)).
@@ -130,9 +131,10 @@ docker kill -s=SIGHUP CONTAINER
 ## File conversion (PDF to Markdown)
 
 `POST /v1/files/convert` (multipart: `file`, `model`, optional
-`output_format`) converts a PDF with a `conversion` backend (the marker
-microservice) and bills `MODEL/DEVICE/conversion` per page. A `conversion`
-backend must have a non-empty `token` and `device`:
+`output_format` and the [OCR options](#vision-ocr)) converts a PDF with a
+`conversion` backend (the marker microservice) and bills
+`MODEL/DEVICE/conversion` per page. A `conversion` backend must have a
+non-empty `token` and `device`:
 
 ```toml
 [backends.pdf-to-markdown]
@@ -191,9 +193,9 @@ else:
 
 `GET /v1/files/convert/{id}` answers `200` with `status` `in_progress`
 (with `Retry-After`), `completed` (`output`, `output_format`, `page_count`,
-`images`, `provenance` when the backend sends it) or `failed` (`error`,
-not billed). `background` accepts `true`/`false` (or `1`/`0`); anything else
-is a `400`.
+`images`; `provenance`, `ocr_engine` and `vision_usage` when the backend
+sends them) or `failed` (`error`, not billed). `background` accepts
+`true`/`false` (or `1`/`0`); anything else is a `400`.
 
 * **Billing:** the pages are billed when a completed result is picked up for
   the first time; later polls return the same result unbilled. Nothing is
@@ -202,8 +204,8 @@ is a `400`.
   grants the claim exactly once per job, so this holds across repeated or
   concurrent polls, proxy restarts and replicas; a fetch that fails or is
   refused does not use up the first pickup. A result the proxy cannot bill
-  (no valid `page_count`, a backend without delivery claims) is never handed
-  out: the poll is a `502`.
+  (no valid `page_count`, unusable `vision_usage`, a backend without delivery
+  claims) is never handed out: the poll is a `502`.
 * **Access:** the id is bound to the API key that submitted the conversion;
   any other key, a modified id, or a job the backend no longer keeps (results
   expire with the backend's retention, 7 days by default) gets `404` with
@@ -227,6 +229,79 @@ is a `400`.
   synchronously (the work is not billed) or, with
   `MARKER_DATALAB_COMPAT_SYNC=False`, queues the job under a content-hash id
   the proxy refuses.
+
+### Vision OCR
+
+A conversion can read the document with a vision model (a `chat` backend of
+this proxy, e.g. Gemma or Qwen) instead of, or on top of, marker. Optional
+form fields:
+
+| Field | Meaning | Default |
+|---|---|---|
+| `ocr_engine` | `marker`, or `vision`: page by page with the vision model | `marker` |
+| `read_images` | `true`: after marker, read the images with the vision model (`marker` only) | `false` |
+| `vision_model` | one of `[files] vision_models` | the first of them |
+| `vision_prompt` | own prompt for `ocr_engine=vision`, checked by the backend | the backend's |
+
+```toml
+[files]
+vision_models = ["gemma-3-27b", "qwen2.5-vl-72b"]  # chat backends; first = default
+```
+
+Each entry must be a `chat` backend with a `device`. Without `vision_models`
+the vision options are a `400`. A model outside the list, an unknown
+`ocr_engine`, `read_images` with `ocr_engine=vision`, a bad boolean, or
+`ocr_engine`, `read_images` or `vision_model` given twice is a `400` before
+the backend is called. Any API key may
+use any listed model, as on `/v1/chat/completions`. The proxy always sends
+`ocr_engine` and `read_images` to the backend, and `vision_model` whenever a
+vision model runs, so the backend's own defaults never decide what is billed.
+
+The file-processor calls the vision model through this proxy with its own
+service key and reports what it used in the completed result:
+`ocr_engine` and `vision_usage` (`null` when no vision model ran, or
+`{model, prompt_tokens, completion_tokens, requests, unmetered_requests}`,
+all five required, the sum over the calls that got an answer). When the result is delivered (the synchronous answer,
+or the first pickup of a background conversion), the client's key gets one
+billing record:
+
+* `ocr_engine=marker`: `MODEL/DEVICE/conversion` x pages, plus, with
+  `read_images`, the vision model's `VISION_MODEL/DEVICE/prompt` and
+  `/completion` tokens (the model's chat products and prices);
+* `ocr_engine=vision`: the vision model's tokens only.
+
+The quantities come from the backend's answer only; form fields named like
+them (`page_count`, `vision_usage`, `delivery_claimed`) are dropped. A
+result is not delivered (`502`, and an error log line `cannot bill it` with
+the key id, request id, pages and usage for billing by hand) when:
+`vision_usage.model` is not in `vision_models` (also after a reload removed
+it), `unmetered_requests` > 0, `vision_usage` is malformed or missing a
+field, `ocr_engine` is reported without the `vision_usage` key, `ocr_engine`
+is `vision` without `vision_usage` or without tokens, `ocr_engine` is
+unknown, or a quantity (pages or tokens) is above 2^53. On the synchronous path the answer must also match the request (the
+engine, the model, and an older file-processor that does not report
+`ocr_engine` cannot serve vision OCR). A poll does not know what was ordered
+and checks the answer alone. A refused poll does not spend the delivery
+claim: once the backend or the config is fixed, the first pickup bills.
+
+A file-processor without vision OCR (no `ocr_engine` in its answer) keeps
+being billed per page as before, as long as no vision model was ordered.
+Deploy in this order (an older proxy passes the vision fields through
+unchecked and unbilled):
+
+1. This proxy with `[files] vision_models` empty: vision orders are a
+   `400`, marker conversions work as before.
+2. The file-processor with vision OCR, without `MARKER_VISION_BASE_URL`.
+3. To turn it on: the file-processor's service key in this proxy, the
+   file-processor's vision settings with the same model aliases, then
+   `[files] vision_models` and SIGHUP.
+
+Vision OCR adds no rate limits or token budgets of its own: the submission
+counts against the conversion model's `rpm`/`concurrency`, and the
+file-processor's calls to the vision model against its service key's. That
+key is subject to the vision models' `rpm`/`concurrency` like any other and
+is shared by all clients: do not set a limit on a vision backend below the
+file-processor's traffic (or set it to 0).
 
 ## Web search and scraping (/v1/web)
 
@@ -789,7 +864,8 @@ These documents have the following fields:
     * `MODEL` is the name of the backend
     * `DEVICE` is the name of the GPU where the model runs
     * `TYPE` is `prompt`, `completion`, `embedding`, `transcription`, or
-      `conversion` (PDF pages for `/v1/files/convert`)
+      `conversion` (PDF pages for `/v1/files/convert`; the vision model's
+      tokens of a conversion are its `prompt` and `completion`)
 * `quantity` -- token count
 * `request_id` -- request ID to correlate prompt/completion counts
 
