@@ -519,6 +519,8 @@ path = "/metrics"     # path under which metrics are served
 | `llmproxy_tokens_total` | Counter | `model`, `type` | Tokens processed (prompt, completion, embedding) |
 | `llmproxy_audio_seconds_total` | Counter | `model` | Seconds of audio transcribed |
 | `llmproxy_file_conversions_total` | Counter | `model` | PDF pages converted to Markdown |
+| `llmproxy_web_pages_total` | Counter | `model` | Web pages billed (scrape, fetched search results, crawl) |
+| `llmproxy_web_queries_total` | Counter | `model` | Web searches and maps billed |
 | `llmproxy_speech_characters_total` | Counter | `model` | Characters of text synthesized to speech |
 | `llmproxy_user_requests_total` | Counter | `user`, `model` | Admitted requests per user (api-key comment, else key id) and model |
 | `llmproxy_user_active_requests` | Gauge | `user`, `model` | In-flight requests per user and model — non-zero series are who is connected right now |
