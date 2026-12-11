@@ -163,6 +163,13 @@ def _ocr_order(f_req, body):
                 param="vision_model" if model is not None
                     else "ocr_engine" if engine == "vision"
                     else "read_images")
+        # vision_models turns on reading the images; the vision engine,
+        # billed by tokens alone, needs [files] vision_engine as well.
+        if engine == "vision" \
+                and cfg.get("files", {}).get("vision_engine") is not True:
+            raise errors.bad_request(f_req,
+                "Vision OCR is not available on this server.",
+                param="ocr_engine")
         if model is None:
             model = allowed[0]
         if vision_backend(cfg, model) is None:

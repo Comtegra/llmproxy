@@ -3,6 +3,7 @@ the one billing record per delivered result (conversion pages and/or the
 vision model's chat tokens, from the backend's answer only)."""
 
 import asyncio
+import copy
 import json
 import logging
 import unittest
@@ -12,6 +13,7 @@ import aiohttp
 import aiohttp.web
 
 from llmproxy import billing, conversion_id, files
+from llmproxy.app import reload_config
 from llmproxy.db import DatabaseError, get_db
 
 from . import mockbackend
@@ -250,7 +252,8 @@ class VisionTestCase(ConversionTestCase):
         url = cfg["backends"]["mymodel"]["url"]
         cfg["backends"]["myvision"] = {"url": url, "token": "mybackendtoken",
             "device": "gpu1", "type": "chat"}
-        cfg["files"] = {"vision_models": ["myvision", "mymodel"]}
+        cfg["files"] = {"vision_models": ["myvision", "mymodel"],
+            "vision_engine": True}
         # A file-processor that reports ocr_engine and vision_usage.
         self.backend.app["marker_control"]["vision"] = True
 
@@ -433,6 +436,111 @@ class TestVisionOrder(VisionTestCase):
             self.assertFalse({"vision_usage", "page_count",
                 "delivery_claimed"} & set(form))
         self.assertEqual(await self.records(), [TOKENS, TOKENS])
+
+
+class TestVisionEngineSwitch(VisionTestCase):
+    """[files] vision_engine: vision_models alone turns on read_images only;
+    ocr_engine=vision needs the switch as well."""
+
+    NOT_AVAILABLE = "Vision OCR is not available on this server."
+
+    async def test_vision_engine_off_refuses_vision_orders(self):
+        for files_cfg in ({"vision_models": ["myvision", "mymodel"]},
+                {"vision_models": ["myvision", "mymodel"],
+                    "vision_engine": False}):
+            self.app["config"]["files"] = files_cfg
+            for fields in ({"ocr_engine": "vision"},
+                    {"ocr_engine": "VISION "},
+                    {"ocr_engine": "vision", "vision_model": "myvision"},
+                    # The engine is what is not available, not the model.
+                    {"ocr_engine": "vision", "vision_model": "nope"}):
+                for background in ("false", "true"):
+                    with self.subTest(files=files_cfg, fields=fields,
+                            background=background):
+                        status, _, data = await self.submit(
+                            background=background, **fields)
+                        self.assertEqual(status, 400, data)
+                        self.assertEqual(data["error"]["message"],
+                            self.NOT_AVAILABLE)
+                        self.assertEqual(data["error"]["param"],
+                            "ocr_engine")
+        self.assertEqual(self.marker_calls(), [])
+        self.assertEqual(await self.records(), [])
+
+    async def test_same_answer_as_without_vision_models(self):
+        # The refusal a client gets today from a server without vision OCR.
+        self.app["config"]["files"] = {}
+        _, _, before = await self.submit(background=None,
+            ocr_engine="vision")
+        self.app["config"]["files"] = {"vision_models": ["myvision"]}
+        _, _, after = await self.submit(background=None, ocr_engine="vision")
+        self.assertEqual(after, before)
+        self.assertEqual(before["error"]["param"], "ocr_engine")
+        self.assertEqual(self.marker_calls(), [])
+
+    async def test_vision_engine_off_still_reads_images(self):
+        self.app["config"]["files"] = {"vision_models": ["myvision"]}
+
+        status, _, data = await self.submit(background=None,
+            read_images="true", _pages="2")
+        self.assertEqual(status, 200, data)
+        job_id = await self.queued(read_images="true", _pages="2")
+        status, _, data = await self.poll(job_id)
+        self.assertEqual(status, 200, data)
+
+        self.assertEqual([f["read_images"] for f in
+            self.backend.app["marker_forms"]], ["true", "true"])
+        self.assertEqual(len(await self.records()), 2)
+
+    async def test_vision_engine_on_takes_vision_orders(self):
+        self.app["config"]["files"] = {"vision_models": ["myvision"],
+            "vision_engine": True}
+
+        status, _, data = await self.submit(background=None,
+            ocr_engine="vision")
+        self.assertEqual(status, 200, data)
+        job_id = await self.queued(ocr_engine="vision")
+        status, _, data = await self.poll(job_id)
+        self.assertEqual(status, 200, data)
+
+        self.assertEqual([f["ocr_engine"] for f in
+            self.backend.app["marker_forms"]], ["vision", "vision"])
+        self.assertEqual(await self.records(), [TOKENS, TOKENS])
+
+    async def test_switch_alone_turns_nothing_on(self):
+        # Without vision_models the vision options are refused as before.
+        self.app["config"]["files"] = {"vision_engine": True}
+        for fields, param in (({"ocr_engine": "vision"}, "ocr_engine"),
+                ({"read_images": "true"}, "read_images"),
+                ({"ocr_engine": "vision", "vision_model": "myvision"},
+                    "vision_model")):
+            with self.subTest(fields=fields):
+                status, _, data = await self.submit(background=None,
+                    **fields)
+                self.assertEqual(status, 400, data)
+                self.assertEqual(data["error"]["message"],
+                    self.NOT_AVAILABLE)
+                self.assertEqual(data["error"]["param"], param)
+        self.assertEqual(self.marker_calls(), [])
+
+    async def test_switch_reloads_on_sighup(self):
+        self.app["config"]["_path"] = "unused-test-path"
+
+        def reload(vision_engine):
+            cfg = copy.deepcopy(self.app["config"])
+            cfg["files"] = {"vision_models": ["myvision"]}
+            if vision_engine is not None:
+                cfg["files"]["vision_engine"] = vision_engine
+            with mock.patch("llmproxy.config.load", return_value=cfg):
+                reload_config(self.app)
+
+        for vision_engine, expected in ((True, 200), (None, 400),
+                (True, 200), (False, 400)):
+            with self.subTest(vision_engine=vision_engine):
+                reload(vision_engine)
+                status, _, data = await self.submit(background=None,
+                    ocr_engine="vision")
+                self.assertEqual(status, expected, data)
 
 
 class TestVisionDelivery(VisionTestCase):

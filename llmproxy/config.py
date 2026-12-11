@@ -21,9 +21,10 @@ DECISION_LIMITS = {"max_questions": 16, "max_branches": 64,
     "max_response_bytes": 4 * 1024 * 1024}
 
 # [files] options: the limits on polling background file conversions
-# (positive integers; defaults live in files.py) and vision_models.
+# (positive integers; defaults live in files.py), vision_models and the
+# vision_engine switch (a boolean, default false).
 FILES_LIMITS = ("max_polls_in_flight", "max_poll_response_bytes")
-FILES_OPTIONS = FILES_LIMITS + ("vision_models",)
+FILES_OPTIONS = FILES_LIMITS + ("vision_models", "vision_engine")
 
 
 def _validate_rate_limit(rl, prefix=""):
@@ -106,6 +107,8 @@ def validate(cfg):
     for key in FILES_LIMITS:
         if key in files and (type(files[key]) is not int or files[key] <= 0):
             raise ConfigError("files.%s must be a positive integer" % key)
+    if "vision_engine" in files and type(files["vision_engine"]) is not bool:
+        raise ConfigError("files.vision_engine must be a boolean")
     _validate_vision_models(files.get("vision_models", []),
         cfg.get("backends", {}))
 
