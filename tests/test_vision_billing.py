@@ -12,7 +12,7 @@ from unittest import mock
 import aiohttp
 import aiohttp.web
 
-from llmproxy import billing, conversion_id, files
+from llmproxy import billing, conversion_id, files, metrics
 from llmproxy.app import reload_config
 from llmproxy.db import DatabaseError, get_db
 
@@ -35,7 +35,14 @@ def usage(**kw):
         **kw}
 
 
+# ocr_engine=vision: the vision model's chat products.
 TOKENS = {"myvision/gpu1/prompt": 1200, "myvision/gpu1/completion": 300}
+
+# read_images with images read: one per-page product with the conversion
+# included, and the tokens under names of their own (never the chat's).
+IMAGES_PRODUCT = "mymarker/none/conversion-images-myvision"
+OCR_TOKENS = {"myvision/gpu1/prompt-ocr": 1200,
+    "myvision/gpu1/completion-ocr": 300}
 
 
 class TestBilledResources(unittest.TestCase):
@@ -57,10 +64,10 @@ class TestBilledResources(unittest.TestCase):
             with self.subTest(data=data):
                 self.assertEqual(self.resources(data), {PRODUCT: 4})
 
-    def test_marker_with_images_pages_and_tokens(self):
+    def test_marker_with_images_billed_per_page_with_ocr_tokens(self):
         self.assertEqual(self.resources({"page_count": 4,
             "ocr_engine": "marker", "vision_usage": usage()}),
-            {PRODUCT: 4, **TOKENS})
+            {IMAGES_PRODUCT: 4, **OCR_TOKENS})
 
     def test_vision_tokens_only(self):
         # No page_count needed: the vision engine is billed by tokens alone.
@@ -193,6 +200,53 @@ class TestBilledResources(unittest.TestCase):
             with self.subTest(name):
                 self.assertUnbillable(data, o)
 
+    # (pages P, images read N, pages billed B = max(P, ceil(N / 10)))
+    IMAGE_BOUNDS = ((1, 1, 1), (1, 10, 1), (1, 11, 2), (200, 10, 200),
+        (3, 45, 5))
+
+    def test_pages_with_images(self):
+        top = files.MAX_QUANTITY
+        for pages, images, billed in self.IMAGE_BOUNDS + ((3, 30, 3),
+                (3, 31, 4), (1, 0, 1), (top, top, top),
+                (1, top, 900719925474100)):
+            with self.subTest(pages=pages, images=images):
+                self.assertEqual(files.pages_with_images(pages, images),
+                    billed)
+
+    def test_images_read_billed_per_page_with_ocr_tokens(self):
+        # Exactly the per-page product and the two token statistics: no
+        # plain conversion, no chat products.
+        order = files.Order(False, "marker", True, "myvision")
+        for pages, images, billed in self.IMAGE_BOUNDS:
+            data = {"page_count": pages, "ocr_engine": "marker",
+                "vision_usage": usage(requests=images)}
+            for o in (None, order):
+                with self.subTest(pages=pages, images=images, order=o):
+                    self.assertEqual(self.resources(data, o),
+                        {IMAGES_PRODUCT: billed, **OCR_TOKENS})
+
+    def test_images_read_named_after_the_model_that_read_them(self):
+        # The model from vision_usage, the device from its chat backend.
+        self.assertEqual(self.resources({"page_count": 2,
+            "ocr_engine": "marker",
+            "vision_usage": usage(model="mymodel", completion_tokens=0)}), {
+                "mymarker/none/conversion-images-mymodel": 2,
+                "mymodel/none/prompt-ocr": 1200,
+                "mymodel/none/completion-ocr": 0})
+
+    def test_images_read_quantities_are_bounded(self):
+        top = files.MAX_QUANTITY
+        self.assertEqual(self.resources({"page_count": top,
+            "ocr_engine": "marker", "vision_usage": usage(prompt_tokens=top,
+                completion_tokens=top, requests=top)}), {
+                    IMAGES_PRODUCT: top, "myvision/gpu1/prompt-ocr": top,
+                    "myvision/gpu1/completion-ocr": top})
+        for key in ("prompt_tokens", "completion_tokens", "requests"):
+            with self.subTest(key=key):
+                self.assertUnbillable({"page_count": 2,
+                    "ocr_engine": "marker",
+                    "vision_usage": usage(**{key: top + 1})})
+
 
 class TestBillFailure(unittest.IsolatedAsyncioTestCase):
     async def bill_failing(self, error, expect, job_id="fc_job",
@@ -208,12 +262,13 @@ class TestBillFailure(unittest.IsolatedAsyncioTestCase):
                     mock.AsyncMock(return_value=db)), \
                 self.assertLogs(logger, level="CRITICAL") as logs, \
                 self.assertRaises(expect):
-            await files._bill(req, {"id": "key-1"}, "mymarker", PRODUCT,
-                {PRODUCT: 4, **TOKENS}, job_id, b_request_id)
+            await files._bill(req, {"id": "key-1"}, "mymarker", 4,
+                {IMAGES_PRODUCT: 4, **OCR_TOKENS}, job_id, b_request_id)
 
         line = next(line for line in logs.output if "Billing record" in line)
         for part in ("api_key_id=key-1", "request_id=req-1",
-                "'myvision/gpu1/prompt': 1200", "'%s': 4" % PRODUCT):
+                "'myvision/gpu1/prompt-ocr': 1200",
+                "'%s': 4" % IMAGES_PRODUCT):
             self.assertIn(part, line)
         return line
 
@@ -333,7 +388,8 @@ class TestVisionOrder(VisionTestCase):
         self.assertEqual(status, 200, data)
         self.assertEqual(self.last_form()["read_images"], "true")
         self.assertEqual(record.call_count, 1)
-        self.assertEqual(await self.records(), [{PRODUCT: 4, **TOKENS}])
+        self.assertEqual(await self.records(),
+            [{IMAGES_PRODUCT: 4, **OCR_TOKENS}])
 
     async def test_default_model_is_sent_explicitly(self):
         for fields in ({"ocr_engine": "vision"}, {"read_images": "1"},
@@ -570,7 +626,8 @@ class TestVisionDelivery(VisionTestCase):
 
         self.assertEqual(status, 200, data)
         self.assertEqual(record.call_count, 1)
-        self.assertEqual(await self.records(), [{PRODUCT: 6, **TOKENS}])
+        self.assertEqual(await self.records(),
+            [{IMAGES_PRODUCT: 6, **OCR_TOKENS}])
 
     async def test_document_without_images_bills_pages_only(self):
         for raw in ("null", json.dumps(usage(prompt_tokens=0,
@@ -778,8 +835,9 @@ class TestVisionDelivery(VisionTestCase):
             "request_id=", line)
         for part in ("RuntimeError", "api_key_id=myuser", "request_id=",
                 "id=%s" % job_id, "backend_request_id=%s" % rid,
-                "'%s': 4" % PRODUCT, "'myvision/gpu1/prompt': 1200",
-                "'myvision/gpu1/completion': 300"):
+                "'%s': 4" % IMAGES_PRODUCT,
+                "'myvision/gpu1/prompt-ocr': 1200",
+                "'myvision/gpu1/completion-ocr': 300"):
             self.assertIn(part, line)
 
     async def test_billing_failure_on_the_sync_path_says_do_not_bill(self):
@@ -799,7 +857,8 @@ class TestVisionDelivery(VisionTestCase):
         self.assertIn("result not delivered (do not bill", line)
         self.assertNotIn("by hand", line)
         for part in ("api_key_id=myuser", "request_id=", "model=mymarker",
-                "'%s': 4" % PRODUCT, "'myvision/gpu1/prompt': 1200"):
+                "'%s': 4" % IMAGES_PRODUCT,
+                "'myvision/gpu1/prompt-ocr': 1200"):
             self.assertIn(part, line)
 
     async def test_poll_checks_the_allowlist_at_delivery(self):
@@ -829,10 +888,184 @@ class TestVisionDelivery(VisionTestCase):
         self.assertEqual(status, 504)
         line = next(line for line in logs.output
             if "Delivery claim outcome unknown" in line)
-        for part in ("'%s': 7" % PRODUCT, "'myvision/gpu1/prompt': 1200",
-                "'myvision/gpu1/completion': 300"):
+        for part in ("'%s': 7" % IMAGES_PRODUCT,
+                "'myvision/gpu1/prompt-ocr': 1200",
+                "'myvision/gpu1/completion-ocr': 300"):
             self.assertIn(part, line)
         self.assertEqual(await self.records(), [])
+
+
+class TestImagesBilling(VisionTestCase):
+    """read_images through the handler and into the database: a result whose
+    vision model read N > 0 images is one record, B = max(P, ceil(N / 10))
+    x <backend>/<device>/conversion-images-<model> and the tokens under
+    prompt-ocr / completion-ocr; with N = 0 it is a plain conversion."""
+
+    BOUNDS = TestBilledResources.IMAGE_BOUNDS
+
+    def read(self, pages, images, **kw):
+        """Form fields for a read_images order the backend answers with
+        ``pages`` pages and ``images`` images read (``kw``: usage fields)."""
+        return {"read_images": "true", "_pages": str(pages),
+            "_usage_raw": json.dumps(usage(requests=images, **kw))}
+
+    async def billed(self):
+        """Billed rows as (api key, {product: quantity}) per record."""
+        db = await get_db(self.app["config"]["db"]["uri"])
+        cur = await db.db.execute(
+            "SELECT api_key, rid, product, quantity FROM event_oneoff")
+        rows = await cur.fetchall()
+        await db.close()
+        records = {}
+        for row in rows:
+            key, products = records.setdefault(row["rid"],
+                (row["api_key"], {}))
+            products[row["product"]] = row["quantity"]
+        return list(records.values())
+
+    async def test_sync_result_recorded_per_page(self):
+        metric = metrics.FILE_CONVERSIONS_TOTAL.labels("mymarker")
+        for pages, images, billed in self.BOUNDS:
+            with self.subTest(pages=pages, images=images):
+                before = metric._value.get()
+                status, _, data = await self.submit(background=None,
+                    **self.read(pages, images))
+                self.assertEqual(status, 200, data)
+                self.assertEqual(data["vision_usage"]["requests"], images)
+                self.assertEqual(await self.billed(), [("myuser",
+                    {IMAGES_PRODUCT: billed, **OCR_TOKENS})])
+                # The metric counts the pages converted, not billed.
+                self.assertEqual(metric._value.get(), before + pages)
+                await self.clear_records()
+
+    async def test_poll_without_order_records_once(self):
+        for pages, images, billed in self.BOUNDS:
+            with self.subTest(pages=pages, images=images):
+                job_id = await self.queued(**self.read(pages, images))
+                for _ in range(3):
+                    status, _, data = await self.poll(job_id)
+                    self.assertEqual(status, 200, data)
+                    self.assertEqual(data["status"], "completed")
+                    self.assertEqual(data["page_count"], pages)
+                self.assertEqual(await self.billed(), [("myuser",
+                    {IMAGES_PRODUCT: billed, **OCR_TOKENS})])
+                await self.clear_records()
+
+    async def test_no_image_read_is_a_plain_conversion(self):
+        # Ordered with read_images, but the model read nothing: vision_usage
+        # null, or no requests and no tokens.
+        for raw in ("null", json.dumps(usage(prompt_tokens=0,
+                completion_tokens=0, requests=0))):
+            with self.subTest(usage=raw):
+                fields = {"read_images": "true", "_pages": "3",
+                    "_usage_raw": raw}
+                status, _, data = await self.submit(background=None,
+                    **fields)
+                self.assertEqual(status, 200, data)
+                job_id = await self.queued(**fields)
+                for _ in range(2):
+                    status, _, data = await self.poll(job_id)
+                    self.assertEqual(status, 200, data)
+        self.assertEqual(await self.records(), [{PRODUCT: 3}] * 4)
+
+    async def test_cached_result_billed_like_a_fresh_one(self):
+        # A file-processor cache hit answers with the vision_usage saved
+        # with the first conversion of the document, under a request id of
+        # its own. Each delivery of it, to any key, sync or background, is
+        # one record at the same price; later polls add none.
+        await self.insert_key("othertoken", "otheruser")
+        other = {"Authorization": "Bearer othertoken"}
+        saved = self.read(3, 45)
+        for headers in (self.AUTH, other):
+            status, _, data = await self.submit(background=None,
+                headers=headers, **saved)
+            self.assertEqual(status, 200, data)
+            status, _, queued = await self.submit(headers=headers, **saved)
+            self.assertEqual(status, 202, queued)
+            for _ in range(2):
+                status, _, data = await self.poll(queued["id"],
+                    headers=headers)
+                self.assertEqual(status, 200, data)
+
+        record = {IMAGES_PRODUCT: 5, **OCR_TOKENS}
+        self.assertEqual(await self.billed(), [("myuser", record)] * 2
+            + [("otheruser", record)] * 2)
+
+    async def test_unbillable_image_results_are_not_delivered(self):
+        cases = (
+            ("not in [files] vision_models", usage(model="nolimit")),
+            ("answered without usage", usage(unmetered_requests=1)),
+            ("tokens but no requests", usage(requests=0)),
+            ("reported no tokens", usage(prompt_tokens=0,
+                completion_tokens=0)),
+            ("malformed vision_usage", usage(requests=1.5)),
+            ("malformed vision_usage", usage(requests=None)),
+        )
+        for reason, u in cases:
+            fields = {"read_images": "true", "_pages": "2",
+                "_usage_raw": json.dumps(u)}
+            with self.subTest(reason=reason, usage=u):
+                with self.assertLogs(self.app.logger, level="ERROR") as logs:
+                    status, _, data = await self.submit(background=None,
+                        **fields)
+                self.assertEqual(status, 502, data)
+                self.assertIn(reason, logs.output[-1])
+
+                job_id = await self.queued(**fields)
+                with self.assertLogs(self.app.logger, level="ERROR") as logs:
+                    status, _, data = await self.poll(job_id)
+                self.assertEqual(status, 502, data)
+                self.assertNotIn("hello", str(data))
+                self.assertIn(reason, logs.output[-1])
+        self.assertEqual(self.backend.app["marker_claims"], [])
+        self.assertEqual(await self.records(), [])
+
+    async def test_model_other_than_ordered(self):
+        # The synchronous answer must match the order; a poll cannot know
+        # it and bills the model that read the images, by its name.
+        fields = self.read(2, 4, model="mymodel")
+        with self.assertLogs(self.app.logger, level="ERROR") as logs:
+            status, _, _ = await self.submit(background=None, **fields)
+        self.assertEqual(status, 502)
+        self.assertIn("the order was", logs.output[-1])
+        self.assertEqual(await self.records(), [])
+
+        job_id = await self.queued(**fields)
+        status, _, data = await self.poll(job_id)
+        self.assertEqual(status, 200, data)
+        self.assertEqual(await self.records(), [{
+            "mymarker/none/conversion-images-mymodel": 2,
+            "mymodel/none/prompt-ocr": 1200,
+            "mymodel/none/completion-ocr": 300}])
+
+    async def test_production_config_unchanged(self):
+        # No [files] at all, as deployed at 67d9c9d: vision options are a
+        # 400, a plain conversion is billed per page, with the
+        # file-processor of today and with the one reporting ocr_engine.
+        del self.app["config"]["files"]
+        for fields, param in (({"ocr_engine": "vision"}, "ocr_engine"),
+                ({"read_images": "true"}, "read_images"),
+                ({"vision_model": "myvision"}, "vision_model")):
+            for background in ("false", "true"):
+                with self.subTest(fields=fields, background=background):
+                    status, _, data = await self.submit(
+                        background=background, **fields)
+                    self.assertEqual(status, 400, data)
+                    self.assertEqual(data["error"]["message"],
+                        "Vision OCR is not available on this server.")
+                    self.assertEqual(data["error"]["param"], param)
+        self.assertEqual(self.marker_calls(), [])
+
+        for vision in (False, True):
+            self.backend.app["marker_control"]["vision"] = vision
+            status, _, data = await self.submit(background=None, _pages="3")
+            self.assertEqual(status, 200, data)
+            self.assertEqual("ocr_engine" in data, vision)
+            job_id = await self.queued(_pages="4")
+            status, _, data = await self.poll(job_id)
+            self.assertEqual(status, 200, data)
+        self.assertEqual(await self.records(), [{PRODUCT: 3}, {PRODUCT: 4}]
+            * 2)
 
 
 class TestReviewerGaps(VisionTestCase):
@@ -863,7 +1096,7 @@ class TestReviewerGaps(VisionTestCase):
                 self.assertEqual(status, 200, data)
                 self.assertEqual(self.last_form()["read_images"], sent)
         self.assertEqual(await self.records(),
-            [{PRODUCT: 2, **TOKENS}] * 2 + [{PRODUCT: 2}] * 3)
+            [{IMAGES_PRODUCT: 2, **OCR_TOKENS}] * 2 + [{PRODUCT: 2}] * 3)
 
     def assertManualBillingLine(self, line):
         # What a person needs to bill the work by hand, and no secrets.
