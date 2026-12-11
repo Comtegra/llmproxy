@@ -1075,3 +1075,16 @@ class TestFilesConfig(unittest.TestCase):
             with self.subTest(models=models), \
                     self.assertRaises(config.ConfigError):
                 self.validate_vision(models)
+
+    def test_vision_engine(self):
+        # A boolean, default false (files.py reads a missing one as off).
+        for files_cfg in ({"vision_engine": True}, {"vision_engine": False},
+                {"vision_engine": True, "vision_models": ["gemma"]}):
+            with self.subTest(files=files_cfg):
+                config.validate({"files": files_cfg,
+                    "backends": copy.deepcopy(self.VISION_BACKENDS)})
+        for value in ("true", "false", 1, 0, [], {}):
+            with self.subTest(vision_engine=value), \
+                    self.assertRaises(config.ConfigError) as cm:
+                config.validate({"files": {"vision_engine": value}})
+            self.assertIn("vision_engine", str(cm.exception))

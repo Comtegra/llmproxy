@@ -25,8 +25,8 @@ idempotent.
 
 See [llmproxy/config.toml](llmproxy/config.toml) for an example configuration file.
 The program will update the list of configured backends, the rate limits
-(including the `[files]` poll limits and vision models) and the
-`[provenance]` settings (see
+(including the `[files]` poll limits, vision models and `vision_engine`)
+and the `[provenance]` settings (see
 [AI Act provenance marking](#eu-ai-act-provenance-marking-art-502)) from the
 config file on SIGHUP. SIGHUP also flushes the authentication cache (see
 [Authentication](#authentication)).
@@ -238,7 +238,7 @@ form fields:
 
 | Field | Meaning | Default |
 |---|---|---|
-| `ocr_engine` | `marker`, or `vision`: page by page with the vision model | `marker` |
+| `ocr_engine` | `marker`, or `vision`: page by page with the vision model (needs `vision_engine`) | `marker` |
 | `read_images` | `true`: after marker, read the images with the vision model (`marker` only) | `false` |
 | `vision_model` | one of `[files] vision_models` | the first of them |
 | `vision_prompt` | own prompt for `ocr_engine=vision`, checked by the backend | the backend's |
@@ -246,10 +246,14 @@ form fields:
 ```toml
 [files]
 vision_models = ["gemma-3-27b", "qwen2.5-vl-72b"]  # chat backends; first = default
+vision_engine = false  # true: also offer ocr_engine=vision
 ```
 
 Each entry must be a `chat` backend with a `device`. Without `vision_models`
-the vision options are a `400`. A model outside the list, an unknown
+the vision options are a `400`. `vision_models` turns on `read_images`;
+`ocr_engine=vision` also needs `vision_engine = true` (a boolean, default
+`false`), otherwise it is the same `400` (`Vision OCR is not available on
+this server.`, `param: ocr_engine`). A model outside the list, an unknown
 `ocr_engine`, `read_images` with `ocr_engine=vision`, a bad boolean, or
 `ocr_engine`, `read_images` or `vision_model` given twice is a `400` before
 the backend is called. Any API key may
@@ -265,10 +269,23 @@ all five required, the sum over the calls that got an answer). When the result i
 or the first pickup of a background conversion), the client's key gets one
 billing record:
 
-* `ocr_engine=marker`: `MODEL/DEVICE/conversion` x pages, plus, with
-  `read_images`, the vision model's `VISION_MODEL/DEVICE/prompt` and
-  `/completion` tokens (the model's chat products and prices);
-* `ocr_engine=vision`: the vision model's tokens only.
+* `ocr_engine=marker`: `MODEL/DEVICE/conversion` x pages (P);
+* `ocr_engine=marker` with `read_images`, when the vision model read
+  N > 0 images (`vision_usage.requests`): instead,
+  `MODEL/DEVICE/conversion-images-VISION_MODEL` x max(P, ceil(N / 10)),
+  one price per page with the conversion included (e.g.
+  `pdf-to-markdown/a5000/conversion-images-gemma-3-27b` = 5 for 3 pages
+  and 45 images), plus the tokens as `VISION_MODEL/DEVICE/prompt-ocr` and
+  `/completion-ocr` (the vision model's device), for statistics: price them
+  at 0. They are never billed as the model's chat products. With N = 0
+  (`vision_usage` null, or no requests and no tokens) the result is billed
+  as a plain conversion;
+* `ocr_engine=vision`: the vision model's tokens only, as its chat products
+  `VISION_MODEL/DEVICE/prompt` and `/completion`.
+
+Billing prices a record by the exact product name (a name missing from the
+price list costs 0), so add `MODEL/DEVICE/conversion-images-VISION_MODEL`
+for each vision model before turning `read_images` on.
 
 The quantities come from the backend's answer only; form fields named like
 them (`page_count`, `vision_usage`, `delivery_claimed`) are dropped. A
@@ -294,7 +311,8 @@ unchecked and unbilled):
 2. The file-processor with vision OCR, without `MARKER_VISION_BASE_URL`.
 3. To turn it on: the file-processor's service key in this proxy, the
    file-processor's vision settings with the same model aliases, then
-   `[files] vision_models` and SIGHUP.
+   `[files] vision_models` (and `vision_engine = true` to offer
+   `ocr_engine=vision` too) and SIGHUP.
 
 Vision OCR adds no rate limits or token budgets of its own: the submission
 counts against the conversion model's `rpm`/`concurrency`, and the
@@ -866,8 +884,11 @@ These documents have the following fields:
     * `MODEL` is the name of the backend
     * `DEVICE` is the name of the GPU where the model runs
     * `TYPE` is `prompt`, `completion`, `embedding`, `transcription`, or
-      `conversion` (PDF pages for `/v1/files/convert`; the vision model's
-      tokens of a conversion are its `prompt` and `completion`)
+      `conversion` (PDF pages for `/v1/files/convert`),
+      `conversion-images-VISION_MODEL` (pages of a conversion whose images
+      that vision model read) or `prompt-ocr` and `completion-ocr` (its
+      tokens there, for statistics); with `ocr_engine=vision` the vision
+      model's tokens are its `prompt` and `completion`
 * `quantity` -- token count
 * `request_id` -- request ID to correlate prompt/completion counts
 
