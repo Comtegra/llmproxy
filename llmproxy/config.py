@@ -217,8 +217,9 @@ def validate(cfg):
 def _validate_vision_models(models, backends):
     """[files] vision_models: the chat models a file conversion may use.
 
-    Their tokens are billed to the client as that model's chat products
-    (<model>/<device>/prompt and /completion), so each must be a chat backend
+    What they read is billed under their name and device (the chat products
+    <model>/<device>/prompt and /completion for ocr_engine=vision, /prompt-ocr
+    and /completion-ocr with read_images), so each must be a chat backend
     with a device, or a delivered result could not be billed.
     """
     if type(models) is not list or len(set(map(str, models))) != len(models):

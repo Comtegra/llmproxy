@@ -52,14 +52,22 @@ http_origin = "*"
 # the backend larger than max_poll_response_bytes is a 502. Reloaded on SIGHUP.
 #
 # vision_models: the chat backends a file conversion may use for vision OCR
-# (form fields ocr_engine=vision / read_images=true, vision_model); the first
-# is the default. Each must be a chat backend with a device: the tokens are
-# billed to the client as that model's <model>/<device>/prompt and
-# /completion. Empty or absent: vision OCR is off (400).
+# (form fields read_images=true / ocr_engine=vision, vision_model); the first
+# is the default. Each must be a chat backend with a device. Empty or absent:
+# vision OCR is off (400). vision_models turns on read_images only;
+# ocr_engine=vision also needs vision_engine = true (default false, else 400).
+# Billed per delivered result (<backend>/<device> of the conversion backend,
+# <model>/<device> of the vision model; P pages, N = images the model read):
+#   marker, or read_images with N = 0:  <backend>/<device>/conversion x P
+#   read_images, N > 0:  <backend>/<device>/conversion-images-<model>
+#     x max(P, ceil(N / 10)), conversion included, plus the tokens as
+#     <model>/<device>/prompt-ocr and /completion-ocr (statistics; price 0)
+#   ocr_engine=vision:  <model>/<device>/prompt and /completion (chat prices)
 #[files]
 #max_polls_in_flight = 4
 #max_poll_response_bytes = 134217728  # 128 MiB (Markdown + base64 images)
 #vision_models = ["gemma-3-27b", "qwen2.5-vl-72b"]
+#vision_engine = false
 
 # EU AI Act Art. 50(2) provenance marking. Generative responses (chat,
 # completions, messages, responses, decisions) carry an
