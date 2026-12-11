@@ -379,7 +379,7 @@ class TestVisionOrder(VisionTestCase):
         self.assertEqual(record.call_count, 1)
         self.assertEqual(await self.records(), [TOKENS])
 
-    async def test_read_images_bills_pages_and_tokens_in_one_record(self):
+    async def test_read_images_billed_per_page_with_ocr_tokens(self):
         with mock.patch.object(billing, "record",
                 wraps=billing.record) as record:
             status, _, data = await self.submit(background=None,
@@ -535,18 +535,25 @@ class TestVisionEngineSwitch(VisionTestCase):
         self.assertEqual(self.marker_calls(), [])
 
     async def test_vision_engine_off_still_reads_images(self):
-        self.app["config"]["files"] = {"vision_models": ["myvision"]}
+        # Without the key (the production config) and with it set to false.
+        for files_cfg in ({"vision_models": ["myvision"]},
+                {"vision_models": ["myvision"], "vision_engine": False}):
+            with self.subTest(files=files_cfg):
+                self.app["config"]["files"] = files_cfg
+                self.backend.app["marker_forms"].clear()
 
-        status, _, data = await self.submit(background=None,
-            read_images="true", _pages="2")
-        self.assertEqual(status, 200, data)
-        job_id = await self.queued(read_images="true", _pages="2")
-        status, _, data = await self.poll(job_id)
-        self.assertEqual(status, 200, data)
+                status, _, data = await self.submit(background=None,
+                    read_images="true", _pages="2")
+                self.assertEqual(status, 200, data)
+                job_id = await self.queued(read_images="true", _pages="2")
+                status, _, data = await self.poll(job_id)
+                self.assertEqual(status, 200, data)
 
-        self.assertEqual([f["read_images"] for f in
-            self.backend.app["marker_forms"]], ["true", "true"])
-        self.assertEqual(len(await self.records()), 2)
+                self.assertEqual([f["read_images"] for f in
+                    self.backend.app["marker_forms"]], ["true", "true"])
+                self.assertEqual(await self.records(),
+                    [{IMAGES_PRODUCT: 2, **OCR_TOKENS}] * 2)
+                await self.clear_records()
 
     async def test_vision_engine_on_takes_vision_orders(self):
         self.app["config"]["files"] = {"vision_models": ["myvision"],
@@ -617,7 +624,7 @@ class TestVisionDelivery(VisionTestCase):
         self.assertEqual(again, data)
         self.assertEqual(await self.records(), [TOKENS])
 
-    async def test_poll_bills_pages_and_image_tokens_in_one_record(self):
+    async def test_poll_bills_read_images_per_page_with_ocr_tokens(self):
         job_id = await self.queued(read_images="true", _pages="6")
 
         with mock.patch.object(billing, "record",
