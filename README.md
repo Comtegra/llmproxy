@@ -265,17 +265,24 @@ The file-processor calls the vision model through this proxy with its own
 service key and reports what it used in the completed result:
 `ocr_engine` and `vision_usage` (`null` when no vision model ran, or
 `{model, prompt_tokens, completion_tokens, requests, unmetered_requests}`,
-all five required, the sum over the calls that got an answer). When the result is delivered (the synchronous answer,
+all five required, the sum over the calls that got an answer; with
+`read_images` also `image_pages`, the number of pages the images read are
+on). When the result is delivered (the synchronous answer,
 or the first pickup of a background conversion), the client's key gets one
 billing record:
 
 * `ocr_engine=marker`: `MODEL/DEVICE/conversion` x pages (P);
 * `ocr_engine=marker` with `read_images`, when the vision model read
-  N > 0 images (`vision_usage.requests`): instead,
-  `MODEL/DEVICE/conversion-images-VISION_MODEL` x max(P, ceil(N / 10)),
-  one price per page with the conversion included (e.g.
-  `pdf-to-markdown/a5000/conversion-images-gemma-3-27b` = 5 for 3 pages
-  and 45 images), plus the tokens as `VISION_MODEL/DEVICE/prompt-ocr` and
+  N > 0 images (`vision_usage.requests`) on I pages
+  (`vision_usage.image_pages`):
+  `MODEL/DEVICE/conversion-images-VISION_MODEL` x max(I, ceil(N / 10)),
+  one price per page with the conversion included, and
+  `MODEL/DEVICE/conversion` x (P - I) for the pages without an image read
+  (left out when there are none). E.g. 10 pages with one chart are
+  `pdf-to-markdown/a5000/conversion-images-gemma-3-27b` = 1 and
+  `pdf-to-markdown/a5000/conversion` = 9; 3 pages, 2 of them with 45 images
+  together, are 5 and 1. Without `image_pages` (file-processor before 2.6.3)
+  I = P. Added to that are the tokens as `VISION_MODEL/DEVICE/prompt-ocr` and
   `/completion-ocr` (the vision model's device), for statistics: price them
   at 0. They are never billed as the model's chat products. With N = 0
   (`vision_usage` null, or no requests and no tokens) the result is billed
@@ -293,7 +300,8 @@ result is not delivered (`502`, and an error log line `cannot bill it` with
 the key id, request id, pages and usage for billing by hand) when:
 `vision_usage.model` is not in `vision_models` (also after a reload removed
 it), `unmetered_requests` > 0, `vision_usage` is malformed or missing a
-field, `ocr_engine` is reported without the `vision_usage` key, `ocr_engine`
+field, `image_pages` is there but not a whole number from 1 to both N and P,
+`ocr_engine` is reported without the `vision_usage` key, `ocr_engine`
 is `vision` without `vision_usage` or without tokens, `ocr_engine` is
 unknown, or a quantity (pages or tokens) is above 2^53. On the synchronous path the answer must also match the request (the
 engine, the model, and an older file-processor that does not report
@@ -885,8 +893,8 @@ These documents have the following fields:
     * `DEVICE` is the name of the GPU where the model runs
     * `TYPE` is `prompt`, `completion`, `embedding`, `transcription`, or
       `conversion` (PDF pages for `/v1/files/convert`),
-      `conversion-images-VISION_MODEL` (pages of a conversion whose images
-      that vision model read) or `prompt-ocr` and `completion-ocr` (its
+      `conversion-images-VISION_MODEL` (pages with images that vision model
+      read) or `prompt-ocr` and `completion-ocr` (its
       tokens there, for statistics); with `ocr_engine=vision` the vision
       model's tokens are its `prompt` and `completion`
 * `quantity` -- token count
