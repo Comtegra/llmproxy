@@ -163,6 +163,13 @@ def _ocr_order(f_req, body):
                 param="vision_model" if model is not None
                     else "ocr_engine" if engine == "vision"
                     else "read_images")
+        # vision_models turns on reading the images; the vision engine,
+        # billed by tokens alone, needs [files] vision_engine as well.
+        if engine == "vision" \
+                and cfg.get("files", {}).get("vision_engine") is not True:
+            raise errors.bad_request(f_req,
+                "Vision OCR is not available on this server.",
+                param="ocr_engine")
         if model is None:
             model = allowed[0]
         if vision_backend(cfg, model) is None:
@@ -246,15 +253,45 @@ def page_count_from_response(data):
     return pages if billable_quantity(pages, minimum=1) else None
 
 
+# Images one billed page of a conversion with read_images covers: a result
+# whose vision model read N images is billed for at least ceil(N /
+# IMAGES_PER_PAGE) pages (pages_with_images), so a short document full of
+# images is not read below cost.
+IMAGES_PER_PAGE = 10
+
+
+def pages_with_images(pages, images):
+    """Pages billed for ``pages`` pages whose vision model read ``images``.
+
+    max(P, ceil(N / IMAGES_PER_PAGE)), in integers: exact for any billable
+    quantity.
+    """
+    return max(pages, -(-images // IMAGES_PER_PAGE))
+
+
+def converted_pages(data):
+    """Pages marker converted in a billed result, or None for the vision
+    engine: what llmproxy_file_conversions_total counts, whatever they were
+    billed as."""
+    if data.get("ocr_engine") == "vision":
+        return None
+    return page_count_from_response(data)
+
+
 class Unbillable(Exception):
     """A result the proxy cannot bill exactly; the message says why."""
 
 
-def vision_resources(cfg, usage):
-    """Chat products of a result's ``vision_usage``, or raise Unbillable.
+# A result's checked vision_usage; device is the vision model's own.
+VisionCalls = collections.namedtuple("VisionCalls",
+    "model device prompt completion requests")
+
+
+def vision_calls(cfg, usage):
+    """A result's ``vision_usage`` as VisionCalls, or raise Unbillable.
 
     ``vision_usage`` sums the vision model calls that got an answer: tokens,
-    ``requests``, and ``unmetered_requests`` (answers without usage). Empty
+    ``requests``, and ``unmetered_requests`` (answers without usage). None
     when no call was made.
     """
     if not isinstance(usage, dict):
@@ -274,7 +311,7 @@ def vision_resources(cfg, usage):
     if not requests:
         if prompt or completion:
             raise Unbillable("vision_usage has tokens but no requests")
-        return {}
+        return None
     if not prompt and not completion:
         raise Unbillable("vision model calls reported no tokens")
     b_cfg = vision_backend(cfg, model)
@@ -284,19 +321,29 @@ def vision_resources(cfg, usage):
     device = b_cfg.get("device")
     if not isinstance(device, str) or not device.strip():
         raise Unbillable("vision model %.64r has no device to bill" % model)
-    return {
-        "%s/%s/prompt" % (model, device): prompt,
-        "%s/%s/completion" % (model, device): completion,
-    }
+    return VisionCalls(model, device, prompt, completion, requests)
 
 
 def billed_resources(cfg, product, data, order=None):
     """Everything one delivered result is billed for, or raise Unbillable.
 
-    ``product`` is the conversion product, billed per page unless the vision
-    engine converted the document. ``order`` is what the client asked for,
-    known on the synchronous path only: a poll checks the answer by itself.
-    The result is never empty, so no zero record is written.
+    ``product`` is the conversion product, ``<backend>/<device>/conversion``.
+    What is billed depends on how the document was converted:
+
+    * marker: ``product`` x pages, also with read_images when the vision
+      model read no image;
+    * marker with N images read by the vision model (read_images,
+      ``vision_usage.requests`` = N > 0): ``<product>-images-<model>`` x
+      pages_with_images(pages, N), the conversion included, and the tokens
+      as ``<model>/<device>/prompt-ocr`` and ``/completion-ocr``, for
+      statistics: never under the model's chat products, whose prices are
+      the chat's;
+    * the vision engine: the model's chat products,
+      ``<model>/<device>/prompt`` and ``/completion``.
+
+    ``order`` is what the client asked for, known on the synchronous path
+    only: a poll checks the answer by itself. The result is never empty, so
+    no zero record is written.
     """
     engine = data.get("ocr_engine")
     usage = data.get("vision_usage")
@@ -317,29 +364,40 @@ def billed_resources(cfg, product, data, order=None):
         # images read without it would go unbilled.
         raise Unbillable("ocr_engine reported without vision_usage")
 
-    resources = {}
     if engine != "vision":
         pages = page_count_from_response(data)
         if pages is None:
             raise Unbillable("no billable page_count")
-        resources[product] = pages
     elif usage is None:
         raise Unbillable("ocr_engine 'vision' without vision_usage")
 
-    tokens = {} if usage is None else vision_resources(cfg, usage)
+    calls = None if usage is None else vision_calls(cfg, usage)
 
     if order is not None:
         if engine != order.ocr_engine:
             raise Unbillable("ocr_engine %r was ordered, the backend used %.64r"
                 % (order.ocr_engine, engine))
-        if tokens and usage["model"] != order.vision_model:
+        if calls is not None and calls.model != order.vision_model:
             raise Unbillable("the backend used vision model %.64r, the "
-                "order was %.64r" % (usage["model"], order.vision_model))
+                "order was %.64r" % (calls.model, order.vision_model))
 
-    resources.update(tokens)
-    if not resources:
-        raise Unbillable("no tokens or pages to bill")
-    return resources
+    if calls is None:
+        if engine == "vision":
+            raise Unbillable("no tokens or pages to bill")
+        return {product: pages}
+    if engine == "vision":
+        return {
+            "%s/%s/prompt" % (calls.model, calls.device): calls.prompt,
+            "%s/%s/completion" % (calls.model, calls.device):
+                calls.completion,
+        }
+    return {
+        "%s-images-%s" % (product, calls.model):
+            pages_with_images(pages, calls.requests),
+        "%s/%s/prompt-ocr" % (calls.model, calls.device): calls.prompt,
+        "%s/%s/completion-ocr" % (calls.model, calls.device):
+            calls.completion,
+    }
 
 
 def _refuse(f_req, user, b_name, reason, data, log_id=None, log_rid=None):
@@ -360,9 +418,11 @@ def _refuse(f_req, user, b_name, reason, data, log_id=None, log_rid=None):
             "billed")
 
 
-async def _bill(f_req, user, b_name, product, resources, job_id=None,
+async def _bill(f_req, user, b_name, pages, resources, job_id=None,
         b_request_id=None):
     """Write the one billing record of a delivered result.
+
+    ``pages`` is what converted_pages counts for the metrics, or None.
 
     On a poll (``job_id`` given) the delivery claim is already spent when
     this runs: if the record cannot be written, no later pickup bills the
@@ -396,8 +456,8 @@ async def _bill(f_req, user, b_name, product, resources, job_id=None,
         raise
     f_req.app.logger.info("Client used: %s for a conversion with %s",
         ", ".join("%s=%s" % item for item in resources.items()), b_name)
-    if product in resources:
-        metrics.FILE_CONVERSIONS_TOTAL.labels(b_name).inc(resources[product])
+    if pages is not None:
+        metrics.FILE_CONVERSIONS_TOTAL.labels(b_name).inc(pages)
 
 
 def _conversion_failed(f_req, b_name, data):
@@ -537,7 +597,7 @@ async def convert(f_req):
 
         f_res = aiohttp.web.Response(body=body, headers=f_hdrs)
 
-        await _bill(f_req, user, b_name, product, resources)
+        await _bill(f_req, user, b_name, converted_pages(data), resources)
 
         return f_res
 
@@ -746,8 +806,8 @@ async def _completed(f_req, user, b_name, b_cfg, product, parsed, job, data):
     claimed = await _claim(f_req, user, b_name, b_cfg, parsed, job["id"],
         resources)
     if claimed:
-        await _bill(f_req, user, b_name, product, resources, job["id"],
-            parsed.request_id)
+        await _bill(f_req, user, b_name, converted_pages(data), resources,
+            job["id"], parsed.request_id)
 
     log_id, log_rid = _log_ids(job["id"], parsed.request_id)
     app.logger.info(
