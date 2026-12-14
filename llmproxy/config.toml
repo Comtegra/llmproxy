@@ -57,11 +57,14 @@ http_origin = "*"
 # vision OCR is off (400). vision_models turns on read_images only;
 # ocr_engine=vision also needs vision_engine = true (default false, else 400).
 # Billed per delivered result (<backend>/<device> of the conversion backend,
-# <model>/<device> of the vision model; P pages, N = images the model read):
+# <model>/<device> of the vision model; P pages, N = images the model read,
+# I = pages those images are on):
 #   marker, or read_images with N = 0:  <backend>/<device>/conversion x P
 #   read_images, N > 0:  <backend>/<device>/conversion-images-<model>
-#     x max(P, ceil(N / 10)), conversion included, plus the tokens as
-#     <model>/<device>/prompt-ocr and /completion-ocr (statistics; price 0)
+#     x max(I, ceil(N / 10)), conversion included, plus
+#     <backend>/<device>/conversion x (P - I) for the other pages, plus the
+#     tokens as <model>/<device>/prompt-ocr and /completion-ocr (statistics;
+#     price 0)
 #   ocr_engine=vision:  <model>/<device>/prompt and /completion (chat prices)
 #[files]
 #max_polls_in_flight = 4

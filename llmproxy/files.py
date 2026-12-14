@@ -253,18 +253,18 @@ def page_count_from_response(data):
     return pages if billable_quantity(pages, minimum=1) else None
 
 
-# Images one billed page of a conversion with read_images covers: a result
-# whose vision model read N images is billed for at least ceil(N /
-# IMAGES_PER_PAGE) pages (pages_with_images), so a short document full of
-# images is not read below cost.
+# Images one page billed at the image price covers: a result whose vision
+# model read N images is billed for at least ceil(N / IMAGES_PER_PAGE) such
+# pages (pages_with_images), so a page full of images is not read below cost.
 IMAGES_PER_PAGE = 10
 
 
 def pages_with_images(pages, images):
-    """Pages billed for ``pages`` pages whose vision model read ``images``.
+    """Pages billed at the image price for ``pages`` pages with ``images``
+    images read.
 
-    max(P, ceil(N / IMAGES_PER_PAGE)), in integers: exact for any billable
-    quantity.
+    max(pages, ceil(images / IMAGES_PER_PAGE)), in integers: exact for any
+    billable quantity.
     """
     return max(pages, -(-images // IMAGES_PER_PAGE))
 
@@ -283,8 +283,10 @@ class Unbillable(Exception):
 
 
 # A result's checked vision_usage; device is the vision model's own.
+# image_pages: pages the images read are on, None from a file-processor that
+# does not report it (before 2.6.3).
 VisionCalls = collections.namedtuple("VisionCalls",
-    "model device prompt completion requests")
+    "model device prompt completion requests image_pages")
 
 
 def vision_calls(cfg, usage):
@@ -321,7 +323,15 @@ def vision_calls(cfg, usage):
     device = b_cfg.get("device")
     if not isinstance(device, str) or not device.strip():
         raise Unbillable("vision model %.64r has no device to bill" % model)
-    return VisionCalls(model, device, prompt, completion, requests)
+    image_pages = None
+    if "image_pages" in usage:
+        image_pages = usage["image_pages"]
+        # Every image read is on one page.
+        if (not billable_quantity(image_pages, minimum=1)
+                or image_pages > requests):
+            raise Unbillable("malformed vision_usage image_pages")
+    return VisionCalls(model, device, prompt, completion, requests,
+        image_pages)
 
 
 def billed_resources(cfg, product, data, order=None):
@@ -333,11 +343,14 @@ def billed_resources(cfg, product, data, order=None):
     * marker: ``product`` x pages, also with read_images when the vision
       model read no image;
     * marker with N images read by the vision model (read_images,
-      ``vision_usage.requests`` = N > 0): ``<product>-images-<model>`` x
-      pages_with_images(pages, N), the conversion included, and the tokens
-      as ``<model>/<device>/prompt-ocr`` and ``/completion-ocr``, for
+      ``vision_usage.requests`` = N > 0) on I pages
+      (``vision_usage.image_pages``): ``<product>-images-<model>`` x
+      pages_with_images(I, N), the conversion included, ``product`` x the
+      pages without an image read, if any, and the tokens as
+      ``<model>/<device>/prompt-ocr`` and ``/completion-ocr``, for
       statistics: never under the model's chat products, whose prices are
-      the chat's;
+      the chat's. Without ``image_pages`` (an older file-processor) every
+      page counts as one with an image;
     * the vision engine: the model's chat products,
       ``<model>/<device>/prompt`` and ``/completion``.
 
@@ -391,13 +404,19 @@ def billed_resources(cfg, product, data, order=None):
             "%s/%s/completion" % (calls.model, calls.device):
                 calls.completion,
         }
-    return {
+    image_pages = pages if calls.image_pages is None else calls.image_pages
+    if image_pages > pages:
+        raise Unbillable("vision_usage image_pages above page_count")
+    resources = {
         "%s-images-%s" % (product, calls.model):
-            pages_with_images(pages, calls.requests),
+            pages_with_images(image_pages, calls.requests),
         "%s/%s/prompt-ocr" % (calls.model, calls.device): calls.prompt,
         "%s/%s/completion-ocr" % (calls.model, calls.device):
             calls.completion,
     }
+    if pages > image_pages:
+        resources[product] = pages - image_pages
+    return resources
 
 
 def _refuse(f_req, user, b_name, reason, data, log_id=None, log_rid=None):

@@ -225,6 +225,45 @@ class TestBilledResources(unittest.TestCase):
                     self.assertEqual(self.resources(data, o),
                         {IMAGES_PRODUCT: billed, **OCR_TOKENS})
 
+    # (pages P, pages with images I, images read N, billed at the image
+    # price = max(I, ceil(N / 10)), billed as plain pages = P - I)
+    SPLIT = ((10, 1, 1, 1, 9), (100, 30, 30, 30, 70), (100, 100, 400, 100, 0),
+        (1, 1, 17, 2, 0), (10, 1, 10, 1, 9), (10, 1, 11, 2, 9),
+        (3, 2, 45, 5, 1), (2, 1, 1, 1, 1))
+
+    def test_only_pages_with_images_billed_at_the_image_price(self):
+        order = files.Order(False, "marker", True, "myvision")
+        for pages, image_pages, images, billed, plain in self.SPLIT:
+            data = {"page_count": pages, "ocr_engine": "marker",
+                "vision_usage": usage(requests=images,
+                    image_pages=image_pages)}
+            expected = {IMAGES_PRODUCT: billed, **OCR_TOKENS}
+            if plain:  # never a record of zero pages
+                expected[PRODUCT] = plain
+            for o in (None, order):
+                with self.subTest(pages=pages, image_pages=image_pages,
+                        images=images, order=o):
+                    self.assertEqual(self.resources(data, o), expected)
+
+    def test_broken_image_pages_is_unbillable(self):
+        # Present but not 1..min(P, N): guessing would bill a wrong price.
+        for value in (0, -1, None, True, 1.0, "1", [1], 5, 4,
+                files.MAX_QUANTITY + 1):
+            with self.subTest(image_pages=value):
+                # P = 4 and N = 3: 4 is above the images read
+                self.assertUnbillable({"page_count": 4,
+                    "ocr_engine": "marker",
+                    "vision_usage": usage(image_pages=value)})
+        # ... and 3 is above the pages
+        self.assertUnbillable({"page_count": 2, "ocr_engine": "marker",
+            "vision_usage": usage(image_pages=3)})
+
+    def test_image_pages_does_not_matter_without_images_read(self):
+        self.assertEqual(self.resources({"page_count": 4,
+            "ocr_engine": "marker", "vision_usage": usage(prompt_tokens=0,
+                completion_tokens=0, requests=0, image_pages=0)}),
+            {PRODUCT: 4})
+
     def test_images_read_named_after_the_model_that_read_them(self):
         # The model from vision_usage, the device from its chat backend.
         self.assertEqual(self.resources({"page_count": 2,
@@ -904,11 +943,14 @@ class TestVisionDelivery(VisionTestCase):
 
 class TestImagesBilling(VisionTestCase):
     """read_images through the handler and into the database: a result whose
-    vision model read N > 0 images is one record, B = max(P, ceil(N / 10))
-    x <backend>/<device>/conversion-images-<model> and the tokens under
-    prompt-ocr / completion-ocr; with N = 0 it is a plain conversion."""
+    vision model read N > 0 images on I pages is one record, max(I, ceil(N /
+    10)) x <backend>/<device>/conversion-images-<model>, the other pages as a
+    plain conversion and the tokens under prompt-ocr / completion-ocr; with
+    N = 0 it is a plain conversion. BOUNDS: without image_pages (an older
+    file-processor) I = P."""
 
     BOUNDS = TestBilledResources.IMAGE_BOUNDS
+    SPLIT = TestBilledResources.SPLIT
 
     def read(self, pages, images, **kw):
         """Form fields for a read_images order the backend answers with
@@ -956,6 +998,29 @@ class TestImagesBilling(VisionTestCase):
                     self.assertEqual(data["page_count"], pages)
                 self.assertEqual(await self.billed(), [("myuser",
                     {IMAGES_PRODUCT: billed, **OCR_TOKENS})])
+                await self.clear_records()
+
+    async def test_pages_without_images_recorded_as_a_plain_conversion(self):
+        # One record per result, sync and polled, with both page products.
+        metric = metrics.FILE_CONVERSIONS_TOTAL.labels("mymarker")
+        for pages, image_pages, images, billed, plain in self.SPLIT:
+            with self.subTest(pages=pages, image_pages=image_pages,
+                    images=images):
+                fields = self.read(pages, images, image_pages=image_pages)
+                before = metric._value.get()
+                status, _, data = await self.submit(background=None, **fields)
+                self.assertEqual(status, 200, data)
+                job_id = await self.queued(**fields)
+                for _ in range(2):
+                    status, _, data = await self.poll(job_id)
+                    self.assertEqual(status, 200, data)
+                record = {IMAGES_PRODUCT: billed, **OCR_TOKENS}
+                if plain:
+                    record[PRODUCT] = plain
+                self.assertEqual(await self.billed(),
+                    [("myuser", record)] * 2)
+                # Pages converted, each counted once per delivery.
+                self.assertEqual(metric._value.get(), before + 2 * pages)
                 await self.clear_records()
 
     async def test_no_image_read_is_a_plain_conversion(self):
@@ -1007,6 +1072,8 @@ class TestImagesBilling(VisionTestCase):
                 completion_tokens=0)),
             ("malformed vision_usage", usage(requests=1.5)),
             ("malformed vision_usage", usage(requests=None)),
+            ("malformed vision_usage image_pages", usage(image_pages=0)),
+            ("image_pages above page_count", usage(image_pages=3)),
         )
         for reason, u in cases:
             fields = {"read_images": "true", "_pages": "2",
