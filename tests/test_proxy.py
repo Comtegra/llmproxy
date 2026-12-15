@@ -384,6 +384,46 @@ class TestChat(LLMProxyAppTestCase):
             {"product": "mywhisper/none/transcription", "quantity": 12.5},
         ])
 
+    async def test_repeated_multipart_fields_rejected(self):
+        # LP-05: model=cheap&model=other routed and billed by the first copy
+        # while the backend received both.
+        cases = (
+            ("/v1/audio/transcriptions", "model", ["mywhisper", "mymarker"]),
+            ("/v1/audio/transcriptions", "file", None),
+            ("/v1/files/convert", "model", ["mymarker", "mymarker"]),
+            ("/v1/files/convert", "file", None),
+        )
+        for path, key, values in cases:
+            with self.subTest(path=path, key=key):
+                model = "mywhisper" if "audio" in path else "mymarker"
+                form = aiohttp.FormData()
+                for v in values or [model]:
+                    form.add_field("model", v)
+                for _ in range(2 if key == "file" else 1):
+                    form.add_field("file", b"RIFFfake", filename="a.wav",
+                        content_type="audio/wav")
+                before = len(self.backend.app["paths"])
+                async with self.client.post(path, data=form,
+                        headers={"Authorization": "Bearer mytoken"}) as res:
+                    self.assertEqual(res.status, 400)
+                    self.assertEqual((await res.json())["error"]["param"],
+                        key)
+                self.assertEqual(len(self.backend.app["paths"]), before)
+        self.assertListEqual(await self.get_events(), [])
+
+    async def test_transcription_stream_is_not_forwarded(self):
+        form = aiohttp.FormData()
+        form.add_field("model", "mywhisper")
+        form.add_field("stream", "true")
+        form.add_field("file", b"RIFFfake", filename="a.wav",
+            content_type="audio/wav")
+        async with self.client.post("/v1/audio/transcriptions", data=form,
+                headers={"Authorization": "Bearer mytoken"}) as res:
+            self.assertEqual(res.status, 200)
+        sent = self.backend.app["transcription_forms"][-1]
+        self.assertNotIn("stream", sent)
+        self.assertEqual(sent["model"], ["mywhisper"])
+
     async def test_file_convert_billing(self):
         form = aiohttp.FormData()
         form.add_field("model", "mymarker")

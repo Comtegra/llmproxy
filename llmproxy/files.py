@@ -209,7 +209,7 @@ def prepare_marker_body(f_req, body):
 
     order = Order(background, *_ocr_order(f_req, body))
 
-    body.pop("model", None)
+    body.popall("model", None)
     if "output_format" not in body:
         body["output_format"] = "markdown"
     return order
