@@ -554,6 +554,40 @@ class TestChat(LLMProxyAppTestCase):
 
         self.assertListEqual(await self.get_events(), [])
 
+    async def test_compressed_body_rejected_before_auth(self):
+        # LP-10: a small deflate body used to be inflated in full by the HTTP
+        # parser before auth or any size limit ran. Now the body is not
+        # decompressed at all and the request is refused with 415, also
+        # without an API key and on the upload routes.
+        import zlib
+        bomb = zlib.compress(b"{" + b" " * (8 * 1024 * 1024) + b"}", 9)
+        self.assertLess(len(bomb), 64 * 1024)
+        for path, token in (("/v1/chat/completions", "badtoken"),
+                ("/v1/chat/completions", "mytoken"),
+                ("/v1/audio/transcriptions", "mytoken")):
+            for encoding in ("deflate", "gzip", "br", "x-unknown"):
+                with self.subTest(path=path, token=token, encoding=encoding):
+                    req = self.client.request("POST", path,
+                        headers={"Authorization": "Bearer %s" % token,
+                            "Content-Type": "application/json",
+                            "Content-Encoding": encoding}, data=bomb)
+                    async with req as res:
+                        self.assertEqual(res.status, 415)
+
+        self.assertListEqual(await self.get_events(), [])
+
+    async def test_request_bodies_are_not_auto_decompressed(self):
+        self.assertIs(self.app._handler_args.get("auto_decompress"), False)
+
+    async def test_identity_encoding_accepted(self):
+        req = self.client.request("POST", "/v1/chat/completions",
+            headers={"Authorization": "Bearer mytoken",
+                "Content-Encoding": "identity"},
+            json={"model": "mymodel",
+                "messages": [{"role": "user", "content": "hi"}]})
+        async with req as res:
+            self.assertEqual(res.status, 200)
+
     @staticmethod
     def _multipart_form():
         # A file field (filename set) forces real multipart/form-data encoding;
@@ -934,31 +968,28 @@ class TestMalformedBody(LLMProxyAppTestCase):
                     self.assertEqual(msg,
                         "Malformed multipart/form-data body.")
 
-    async def test_body_not_matching_content_encoding_is_400(self):
-        # aiohttp decompresses by Content-Encoding and fails the read with
-        # RequestPayloadError when the body isn't actually compressed.
+    async def test_compressed_body_is_415_not_decoded(self):
+        # Request bodies are never decompressed (LP-10), so a Content-Encoding
+        # other than identity is refused up front with 415, whether or not
+        # the body really is compressed.
         form = (b'--xyz\r\nContent-Disposition: form-data; name="model"\r\n'
             b"\r\nmywhisper\r\n--xyz--\r\n")
         cases = [
             ("/v1/chat/completions", b'{"model": "mymodel"}',
-                "application/json", "Could not decode the request body."),
-            ("/v1/messages", b'{"model": "mymodel"}',
-                "application/json", "Could not decode the request body."),
+                "application/json"),
+            ("/v1/messages", b'{"model": "mymodel"}', "application/json"),
             ("/v1/audio/transcriptions", form,
-                "multipart/form-data; boundary=xyz",
-                "Malformed multipart/form-data body."),
-            ("/v1/files/convert", form,
-                "multipart/form-data; boundary=xyz",
-                "Malformed multipart/form-data body."),
+                "multipart/form-data; boundary=xyz"),
+            ("/v1/files/convert", form, "multipart/form-data; boundary=xyz"),
         ]
         for encoding in ("gzip", "deflate"):
-            for path, body, content_type, expected in cases:
+            for path, body, content_type in cases:
                 with self.subTest(encoding=encoding, path=path):
                     req = self.client.request("POST", path, data=body,
                         headers={**self.AUTH, "Content-Type": content_type,
                             "Content-Encoding": encoding})
-                    msg = await self._assert_400(req, path)
-                    self.assertEqual(msg, expected)
+                    async with req as res:
+                        self.assertEqual(res.status, 415)
 
     async def test_failed_multipart_releases_spooled_files(self):
         # The file part is spooled to a temp file before a later part fails

@@ -90,6 +90,22 @@ JSON_BODY_LIMIT = 32 * 1024 * 1024  # default cap for non-upload endpoints
 
 
 @aiohttp.web.middleware
+async def reject_content_encoding(req, handler):
+    # Request bodies are never decompressed (auto_decompress=False in
+    # create_app): aiohttp would otherwise inflate a deflate/gzip/br body in
+    # its parser, before any middleware, auth or size limit runs, so a few KB
+    # without an API key became tens of MB in memory (LP-10). No supported
+    # client compresses request bodies; refuse them explicitly instead of
+    # forwarding bytes the handler would fail to parse.
+    encoding = req.headers.get("Content-Encoding", "identity").strip().lower()
+    if encoding not in ("", "identity"):
+        raise aiohttp.web.HTTPUnsupportedMediaType(
+            text="Content-Encoding %r is not supported for request bodies" %
+                encoding[:32])
+    return await handler(req)
+
+
+@aiohttp.web.middleware
 async def limit_request_body(req, handler):
     # client_max_size must be large enough for audio uploads, but that would let
     # a client buffer gigabytes of JSON on the text endpoints and OOM the
@@ -152,6 +168,9 @@ async def create_app(cfg):
     # conversion (matches the whisper microservice's 2 GiB limit).
     app = aiohttp.web.Application(
         client_max_size=cfg.get("client_max_size", 2 * 1024 ** 3),
+        # Never inflate request bodies in the HTTP parser; see
+        # reject_content_encoding (LP-10).
+        handler_args={"auto_decompress": False},
         middlewares=[
             metrics.metrics_middleware,
             assign_request_id,
@@ -159,6 +178,7 @@ async def create_app(cfg):
             add_cors_headers,
             health.require_db,
             close_db,
+            reject_content_encoding,
             limit_request_body,
         ])
 
