@@ -535,10 +535,11 @@ segment — monitor `llmproxy_audio_seconds_total` and the billing stream.
 
 ## Monitoring (Prometheus metrics)
 
-The proxy exposes Prometheus-compatible metrics at `/metrics` by default.
-This endpoint can be scraped by Prometheus to monitor request volume,
-error rates, backend latency, and token usage — enabling alerts when
-traffic spikes or error rates increase.
+The proxy exposes Prometheus-compatible metrics at `/metrics` on a separate
+listener, port 9090 by default; the API port never serves them.
+Prometheus can scrape them to monitor request volume, error rates, backend
+latency and token usage, and alert when traffic spikes or error rates
+increase.
 
 ### Configuration
 
@@ -547,20 +548,20 @@ Metrics are controlled by the `[metrics]` section in
 
 ```toml
 [metrics]
-enabled = true        # set to false to disable the /metrics endpoint
+enabled = true        # set to false to disable the metrics listener
 path = "/metrics"     # path under which metrics are served
-port = 9090           # serve metrics on a separate listener, not the API port
-#host = "0.0.0.0"     # bind address of that listener (requires port)
+#host = "0.0.0.0"     # bind address of the metrics listener
+#port = 9090          # port of the metrics listener (never the API port)
 #token = "..."        # bearer token the scraper must send; else 404
 ```
 
-**Do not expose the metrics to API clients.** The `user` labels name every
-API key's owner and show who is using which model right now. Without `port`
-the endpoint shares the API listener, so anyone who can reach the API can
-read it unless the ingress blocks the path. Set `port` (and keep that port
-out of the public Service/Ingress), set a `token` (or the
-`LLMPROXY_METRICS_TOKEN` env var), or both. The endpoint never sends CORS
-headers. A scrape without the right token gets `404`.
+**Keep the metrics inside the cluster.** The `user` labels name every API
+key's owner and show who is using which model right now. Expose the metrics
+port only on an internal Service, never through the Ingress or a public
+LoadBalancer, and if you can, restrict it with a NetworkPolicy to the
+monitoring namespace. A `token` (or the `LLMPROXY_METRICS_TOKEN` env var)
+adds a second check. The endpoint never sends CORS headers, and a scrape
+without the right token gets `404`.
 
 ### Available metrics
 
@@ -591,9 +592,9 @@ headers. A scrape without the right token gets `404`.
 If you run Prometheus Operator (kube-prometheus-stack), the full path
 from deploy to Grafana is:
 
-1. **Deploy** the new llmproxy version with `[metrics] port = 9090` and
-   add a `metrics` port (9090) to the Service. Do not route that port from
-   the Ingress. With a `token`, store it in a Secret, pass it to the proxy
+1. **Deploy** llmproxy and add a `metrics` port (9090, the default
+   `[metrics] port`) to the Service. Do not route that port from the
+   Ingress. With a `token`, store it in a Secret, pass it to the proxy
    as `LLMPROXY_METRICS_TOKEN`, and reference the same Secret in the
    ServiceMonitor's `authorization` (see the manifests).
 
@@ -808,15 +809,26 @@ with an error, so a wrong URI still fails loudly. MongoDB clients use
 * `GET /readyz` returns 503 (200 otherwise), so a readiness probe takes the
   pod out of the Service without restarting it;
 * every `/v1/*` request is rejected with 503 and `Retry-After: 5` before it
-  reaches a backend, so no traffic is served that cannot be billed. `/readyz`
-  and `/metrics` are never blocked;
+  reaches a backend, so no traffic is served that cannot be billed. `/readyz`,
+  `/livez` and the metrics are never blocked;
 * an API-key lookup that misses the auth cache returns 503.
 
 In Kubernetes, point the readiness probe and a startup probe at `/readyz`.
 Keep the startup probe window (`periodSeconds` x `failureThreshold`) longer
-than `db.startup_timeout`, and keep liveness on `/metrics` (on the metrics
-port when `[metrics] port` is set; with a token, use a `tcpSocket` probe
-instead) so a database outage never restarts the container.
+than `db.startup_timeout`, and point liveness at `/livez` on the API port: it
+answers whenever the event loop does, so a database outage never restarts
+the container.
+
+```yaml
+livenessProbe:
+  httpGet: {path: /livez, port: 8080}
+readinessProbe:
+  httpGet: {path: /readyz, port: 8080}
+startupProbe:
+  httpGet: {path: /readyz, port: 8080}
+  failureThreshold: 36
+  periodSeconds: 10
+```
 
 ```toml
 [db]

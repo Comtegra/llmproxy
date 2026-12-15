@@ -74,10 +74,6 @@ async def add_request_id_header(req, handler):
 
 @aiohttp.web.middleware
 async def add_cors_headers(req, handler):
-    # The metrics endpoint is for a scraper, never for a browser: no CORS
-    # headers, so a web page cannot read it cross-origin (LP-02).
-    if req.match_info.handler is metrics.metrics_handler:
-        return await handler(req)
     try:
         res = await handler(req)
     except aiohttp.web.HTTPMethodNotAllowed as e:
@@ -145,6 +141,10 @@ async def limit_request_body(req, handler):
             raise aiohttp.web.HTTPRequestEntityTooLarge(
                 limit, req.content_length)
     return await handler(req)
+
+
+METRICS_HOST_DEFAULT = "0.0.0.0"
+METRICS_PORT_DEFAULT = 9090
 
 
 async def metrics_listener_ctx(app, *, host, port, path):
@@ -253,17 +253,17 @@ async def create_app(cfg):
         aiohttp.web.post("/v1/responses", responses.responses),
         # Readiness: 503 while the database is unreachable (see health.py).
         aiohttp.web.get(health.READYZ_PATH, health.readyz),
+        aiohttp.web.get(health.LIVEZ_PATH, health.livez),
     ]
 
-    # Prometheus metrics endpoint.  The path is configurable; defaults
-    # to "/metrics".  When disabled the endpoint is simply not registered.
-    # With [metrics] port it is served ONLY on that separate listener (one
-    # the public ingress does not route to), not on the API port (LP-02).
+    # Prometheus metrics endpoint.  The series name customers and their live
+    # activity (LP-02), so they are never served on the API listener: only on
+    # a separate one ([metrics] host/port, default 0.0.0.0:9090) that the
+    # public Service/Ingress does not route to.  The path defaults to
+    # "/metrics"; when disabled there is no listener at all.
     metrics_cfg = cfg.get("metrics", {})
     metrics_path = metrics_cfg.get("path", "/metrics")
     metrics_enabled = metrics_cfg.get("enabled", True)
-    if metrics_enabled and "port" not in metrics_cfg:
-        routes.append(aiohttp.web.get(metrics_path, metrics.metrics_handler))
 
     app.add_routes(routes)
 
@@ -297,9 +297,10 @@ async def create_app(cfg):
                 "%s" % (bb_cfg["dir"], e)) from e
         app["billing_buffer"] = buffer
 
-    if metrics_enabled and "port" in metrics_cfg:
+    if metrics_enabled:
         app.cleanup_ctx.append(functools.partial(metrics_listener_ctx,
-            host=metrics_cfg.get("host", "0.0.0.0"), port=metrics_cfg["port"],
+            host=metrics_cfg.get("host", METRICS_HOST_DEFAULT),
+            port=metrics_cfg.get("port", METRICS_PORT_DEFAULT),
             path=metrics_path))
 
     await health.check_db(app)
