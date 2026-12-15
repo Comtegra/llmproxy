@@ -94,6 +94,18 @@ enabled = true
 # Path under which the metrics endpoint is served.
 path = "/metrics"
 
+# The metrics name every API key's owner and what they use right now, so
+# they must not be reachable by API clients. Do at least one of:
+#
+# Serve them on a separate listener (not on the API port) that the public
+# ingress does not route to. host defaults to 0.0.0.0.
+#port = 9090
+#host = "0.0.0.0"
+#
+# Require a bearer token from the scraper (scrapes without it get 404).
+# Prefer the LLMPROXY_METRICS_TOKEN env var over writing it here.
+#token = ""
+
 [db]
 
 # Database URI

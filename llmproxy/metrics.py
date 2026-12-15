@@ -47,6 +47,7 @@ Prometheus.  The following metric families are provided:
 """
 
 import contextlib
+import hmac
 import time
 
 import aiohttp.web
@@ -210,6 +211,10 @@ USER_ACTIVE_REQUESTS = prometheus_client.Gauge(
     registry=_REGISTRY,
 )
 
+# Methods kept as-is in the `method` label; anything else is "OTHER".
+HTTP_METHODS = frozenset({"GET", "HEAD", "POST", "PUT", "PATCH", "DELETE",
+    "OPTIONS"})
+
 # Label value when no auth row is available (fixed string, so cardinality
 # stays bounded even for unauthenticated paths).
 ANONYMOUS_USER = "__anon__"
@@ -324,7 +329,10 @@ async def metrics_middleware(req, handler):
         canonical = resource.canonical if resource is not None else req.rel_url.path
         path = _normalize_path(canonical,
             req.app.get("known_paths") or frozenset())
-        labels = (req.method, path, str(status))
+        # The method is client-supplied: an arbitrary token would mint a new
+        # series per request, before auth (cardinality DoS on Prometheus).
+        method = req.method if req.method in HTTP_METHODS else "OTHER"
+        labels = (method, path, str(status))
         REQUESTS_TOTAL.labels(*labels).inc()
         REQUEST_DURATION_SECONDS.labels(*labels).observe(duration)
 
@@ -333,8 +341,26 @@ async def metrics_middleware(req, handler):
 # Endpoint
 # ---------------------------------------------------------------------------
 
+def _authorized(req):
+    """True when the scrape carries the configured bearer token, or when no
+    token is configured. Compared in constant time."""
+    token = req.app["config"].get("metrics", {}).get("token")
+    if not token:
+        return True
+    scheme, _, given = req.headers.get("Authorization", "").partition(" ")
+    return scheme == "Bearer" and hmac.compare_digest(
+        given.encode(), token.encode())
+
+
 async def metrics_handler(req):
-    """Expose metrics in the Prometheus exposition format."""
+    """Expose metrics in the Prometheus exposition format.
+
+    The series name the proxy's customers and what they use right now, so
+    they must not be public (LP-02): serve them on a separate listener
+    (``[metrics] port``) and/or require ``[metrics] token``. A scrape without
+    the token gets a plain 404, as if the endpoint did not exist."""
+    if not _authorized(req):
+        raise aiohttp.web.HTTPNotFound()
     data = prometheus_client.generate_latest(_REGISTRY)
     return aiohttp.web.Response(
         body=data,
