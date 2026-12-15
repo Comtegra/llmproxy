@@ -52,6 +52,12 @@ def validate(cfg):
             if type(value) is not int or value <= 0:
                 raise ConfigError("%s must be a positive integer" % key)
 
+    if "realtime_max_sessions" in cfg:
+        value = cfg["realtime_max_sessions"]
+        if type(value) is not int or value <= 0:
+            raise ConfigError(
+                "realtime_max_sessions must be a positive integer")
+
     if "auth_cache_ttl" in cfg:
         value = cfg["auth_cache_ttl"]
         if type(value) is not int or value < 0:
@@ -164,14 +170,16 @@ def validate(cfg):
             for key in ("token", "device"):
                 if type(meta.get(key)) is not str or not meta[key].strip():
                     raise ConfigError('Backend "%s" %s must be a non-empty string' % (name, key))
-            if "heartbeat" in meta:
-                # WS keepalive ping interval, seconds; guards long sessions
-                # against silent half-open connections.
-                value = meta["heartbeat"]
-                if type(value) not in (int, float) or not math.isfinite(value) \
-                        or value <= 0:
-                    raise ConfigError(
-                        'Backend "%s" heartbeat must be finite and positive' % name)
+            # heartbeat: WS keepalive ping interval, seconds; guards long
+            # sessions against silent half-open connections. idle_timeout:
+            # seconds without a client frame before the session is closed.
+            for key in ("heartbeat", "idle_timeout"):
+                if key in meta:
+                    value = meta[key]
+                    if type(value) not in (int, float) \
+                            or not math.isfinite(value) or value <= 0:
+                        raise ConfigError('Backend "%s" %s must be finite '
+                            'and positive' % (name, key))
         if "decision_limits" in meta:
             limits = meta["decision_limits"]
             if meta["type"] != "decision" or type(limits) is not dict:

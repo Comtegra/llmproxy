@@ -292,9 +292,21 @@ async def create_app(cfg):
         connect=app["config"]["timeout_connect"],
         sock_read=app["config"]["timeout_read"],
     )
-    app["client"] = aiohttp.ClientSession(timeout=timeout)
+    # One session for all HTTP backends. A DummyCookieJar: a Set-Cookie from
+    # one backend response must never ride along on another client's request.
+    app["client"] = aiohttp.ClientSession(timeout=timeout,
+        cookie_jar=aiohttp.DummyCookieJar())
+    # Realtime WebSockets get their own pool (LP-11): a session holds its
+    # connection for as long as the client keeps the socket, and idle
+    # sessions of one key used to exhaust the shared 100-connection pool so
+    # every other client's HTTP request timed out with 504.
+    app["ws_client"] = aiohttp.ClientSession(timeout=timeout,
+        cookie_jar=aiohttp.DummyCookieJar(),
+        connector=aiohttp.TCPConnector(limit=cfg.get(
+            "realtime_max_sessions", realtime.MAX_SESSIONS_DEFAULT)))
     async def client_close(app):
         await app["client"].close()
+        await app["ws_client"].close()
     app.on_cleanup.append(client_close)
 
     # The Mongo client is process-global and its per-request close() is a no-op,
