@@ -1730,6 +1730,22 @@ class TestMetricsSeparateListener(LLMProxyAppTestCase):
                 self.assertNotIn("Access-Control-Allow-Origin", res.headers)
 
 
+class TestServerHeader(LLMProxyAppTestCase):
+    async def test_no_version_in_server_header(self):
+        for path in ("/v1/models", "/nope", "/metrics"):
+            with self.subTest(path=path):
+                async with self.client.get(path) as res:
+                    self.assertEqual(res.headers["Server"], "llmproxy")
+
+
+class TestHardeningConfig(unittest.TestCase):
+    def test_tls_needs_cert_and_key(self):
+        for cfg in ({"cert": "c.pem"}, {"key": "k.pem"}):
+            with self.subTest(cfg=cfg), self.assertRaises(config.ConfigError):
+                config.validate(cfg)
+        config.validate({"cert": "c.pem", "key": "k.pem"})
+
+
 class TestMetricsConfig(unittest.TestCase):
     def test_validation(self):
         for bad in ({"port": 0}, {"port": "9090"}, {"host": "0.0.0.0"},

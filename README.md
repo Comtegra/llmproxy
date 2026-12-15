@@ -715,10 +715,16 @@ repository and file.
 sqlite3 db.sqlite < llmproxy/schema.sql
 ```
 
+   The image runs as UID 10001 with `/data` as its working directory, so
+   `sqlite://db.sqlite` means `/data/db.sqlite`. Mount a directory there (not
+   the single file: SQLite writes a journal next to it) and make it writable
+   for that UID, e.g. `mkdir data && mv db.sqlite data/ && sudo chown -R
+   10001:10001 data`.
+
 2. Copy [llmproxy/config.toml](llmproxy/config.toml) to your repository. A good
 relative path would be `secrets/llm-billing-proxy-config.toml`.
 3. Add appropriate entries to your compose file's `services` and `secrets`
-sections. There's a template [compose.yml](compose.yml) in this repository.
+sections. There's a template [compose.yaml](compose.yaml) in this repository.
 4. Bring the new service up and verify it started correctly
 (e.g `docker compose up llm-billing-proxy`).
 
@@ -733,7 +739,7 @@ relative path would be `secrets/llm-billing-proxy-config.toml`.
 3. In the config edit `uri` in section `db` so that it includes credentials for
 the Mongo user (e.g. `mongodb://myuser:mypass@host:27017/?authSource=cgc`).
 4. Add appropriate entries to your compose file's `services` and `secrets`
-sections. There's a template [compose.yml](compose.yml) in this repository.
+sections. There's a template [compose.yaml](compose.yaml) in this repository.
 5. Bring the new service up and verify it started correctly
 (e.g `docker compose up llm-billing-proxy`).
 
@@ -856,7 +862,9 @@ ReadWriteMany PVC). A rescheduled pod gets a new name, so a per-pod directory
 would strand its records. Every replica replays the whole directory, and the
 `_id` makes that safe without locking. An `emptyDir` is lost exactly when the
 pod is moved, which is usually when MongoDB is moved too. The directory must
-be writable at startup or the proxy refuses to start. The MongoDB user needs
+be writable at startup or the proxy refuses to start. The image runs as
+UID 10001 (not root), so give the pod `securityContext.fsGroup: 10001` or
+make the volume writable for that UID. The MongoDB user needs
 no extra privileges: the buffer only uses `insert`.
 
 Watch `llmproxy_billing_buffer_size` (records waiting; every replica reports

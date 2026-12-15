@@ -23,11 +23,19 @@ COPY MANIFEST.in .
 COPY pyproject.toml .
 COPY llmproxy llmproxy
 
-RUN gpep517 build-wheel --wheel-dir .dist --output-fd 3 3>&1 >&2
-RUN python3 -m installer .dist/llmproxy-*.whl
+# One layer, so the build tree does not stay in a lower layer.
+RUN gpep517 build-wheel --wheel-dir .dist --output-fd 3 3>&1 >&2 \
+	&& python3 -m installer .dist/llmproxy-*.whl \
+	&& rm -rf /root/llmproxy
 
-RUN rm -rf /root/llmproxy
+# Run unprivileged. A mounted billing_buffer dir or SQLite directory must be
+# writable by this UID (in Kubernetes: securityContext.fsGroup: 10001).
+# /data is the working directory, so a relative sqlite://db.sqlite lands in a
+# directory this UID can write (/ is not writable for it).
+RUN adduser -D -H -u 10001 llmproxy \
+	&& install -d -o 10001 -g 10001 /data
+USER 10001
 
-WORKDIR /
+WORKDIR /data
 
 ENTRYPOINT ["python3", "-m", "llmproxy"]

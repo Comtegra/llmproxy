@@ -27,7 +27,20 @@ UPLOAD_PATHS = frozenset({
 })
 
 
+def warn_backend_config(app):
+    """Log configuration that works but is likely a mistake."""
+    for name, cfg in app["config"].get("backends", {}).items():
+        if cfg.get("type") in ("chat", "embedding", "transcription") \
+                and not cfg.get("token"):
+            logging.warning("Backend %s has no token: every request to it "
+                "will fail", name)
+        if cfg.get("verify_ssl") is False:
+            logging.warning("Backend %s: TLS certificate verification is "
+                "disabled (verify_ssl = false)", name)
+
+
 async def check_backends(app):
+    warn_backend_config(app)
     for name, cfg in app["config"].get("backends", {}).items():
         try:
             ssl = None if cfg.get("verify_ssl", True) else False
@@ -253,6 +266,12 @@ async def create_app(cfg):
         routes.append(aiohttp.web.get(metrics_path, metrics.metrics_handler))
 
     app.add_routes(routes)
+
+    # aiohttp announces its exact version in every response ("Python/3.12
+    # aiohttp/3.10.9"), which tells a scanner which CVEs to try.
+    async def hide_server_version(req, res):
+        res.headers["Server"] = "llmproxy"
+    app.on_response_prepare.append(hide_server_version)
 
     # The metrics middleware bounds its `path` label to the routes we actually
     # serve; derive that set from the router (not a hand-maintained list) so a

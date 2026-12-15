@@ -80,6 +80,10 @@ def validate(cfg):
 
     _validate_metrics(cfg.get("metrics", {}))
 
+    # TLS needs both; one alone used to fall back to plain HTTP silently.
+    if bool(cfg.get("cert")) != bool(cfg.get("key")):
+        raise ConfigError("cert and key must be set together (TLS)")
+
     db = cfg.get("db", {})
     for key in ("startup_timeout", "health_interval"):
         if key in db:

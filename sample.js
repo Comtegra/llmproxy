@@ -1,3 +1,5 @@
+// DEVELOPMENT ONLY: guessable keys. Never load into a database a reachable
+// proxy uses.
 // Insert example API keys
 
 cgc = db.getSiblingDB("cgc");
