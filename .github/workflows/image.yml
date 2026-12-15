@@ -1,22 +1,74 @@
-on: [push, workflow_dispatch]
+# Builds the image on every push; PUBLISHES it to ghcr.io only from master
+# and from version tags (1.2.3), after the tests pass. Production pulls
+# ghcr.io/comtegra/llmproxy:<version>.
+#
+# Every action is pinned to a full commit SHA (a moved tag must not run new
+# code with a token that can push images); the comment names the release.
+# Branch and tag protection on GitHub is still what stops someone with push
+# access from changing this file on their own branch (cgc/cgc#615 LP-07).
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
 jobs:
-  build:
+  test:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v3
-      - uses: docker/metadata-action@v3
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      # In the Dockerfile's base image, so the tests run on the packages we
+      # ship. (docker run, because JavaScript actions cannot run in an
+      # Alpine job container.)
+      - run: >
+          docker run --rm -v "$PWD:/src:ro" -w /src
+          -e PYTHONDONTWRITEBYTECODE=1
+          alpine:3.23
+          sh -c 'apk upgrade -q && apk add -q py3-aiohttp py3-aiosqlite py3-mongo
+          py3-pip py3-prometheus-client py3-yarl
+          && pip install -q --break-system-packages motor==3.5.0
+          && python3 -m unittest'
+
+  image:
+    needs: test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Publish only from master and version tags
+        env:
+          REF: ${{ github.ref }}
+        run: |
+          if [ "$REF" = refs/heads/master ] \
+              || [[ "$REF" =~ ^refs/tags/[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo PUBLISH=true >> "$GITHUB_ENV"
+          else
+            echo PUBLISH=false >> "$GITHUB_ENV"
+          fi
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302  # v6.2.0
         id: metadata
         with:
           images: ghcr.io/${{ github.repository }}
-      - uses: docker/login-action@v1
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069  # v4.4.1
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550  # v4.8.0
+        if: env.PUBLISH == 'true'
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - uses: int128/kaniko-action@v1
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc  # v7.4.0
         with:
-          push: true
+          context: .
+          push: ${{ env.PUBLISH == 'true' }}
           tags: ${{ steps.metadata.outputs.tags }}
           labels: ${{ steps.metadata.outputs.labels }}
-          # no layer cache: "apk upgrade" must run at every release
-          cache: false
+          # No layer cache (no cache-from/cache-to; the runner's builder is
+          # fresh): "apk upgrade" must run at every release.
+          no-cache: true
