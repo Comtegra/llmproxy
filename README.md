@@ -115,6 +115,14 @@ deployment in tokens (prompt plus completion). This value is exposed through
 limit. It should match the backend deployment setting (for example vLLM
 `--max-model-len`), not just the public model card.
 
+A `chat` backend may set `cache_salt = true` to isolate vLLM's prefix
+cache per API key: the proxy then sends `cache_salt` (an HMAC of the key id
+under the backend token) with every JSON request and overwrites any value
+the client sent. Without it, one key can tell whether another key recently
+sent the same prompt prefix (from `cached_tokens` or from latency). Needs
+vLLM 0.9 or newer; prefix sharing between different keys is lost, sharing
+within one key stays.
+
 A backend may also define `model`, the real model id (repo name, e.g.
 `meta-llama/Meta-Llama-3-8B-Instruct`) the backend expects in place of the
 client's `model` field. This is exposed through `/v1/models` as `model_repo` --

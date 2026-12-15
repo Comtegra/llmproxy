@@ -12,6 +12,7 @@ async def health(req):
 
 async def chat(req):
     b = await req.json()
+    req.app.setdefault("chat_bodies", []).append(b)
     if b["model"] != "mymodel":
         raise aiohttp.web_exceptions.HTTPBadRequest(body="bad model")
 

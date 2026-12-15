@@ -1,4 +1,6 @@
 import contextlib
+import hashlib
+import hmac
 import json
 import os
 import time
@@ -211,6 +213,16 @@ async def request(f_req, body_transform=None, user=None, path=None, *,
 
     if post_budget_transform is not None:
         post_budget_transform(b_body)
+
+    if (b_cfg.get("cache_salt") and user is not None
+            and f_req.content_type == "application/json"):
+        # Isolate vLLM's prefix cache per API key (LP-06): without a salt a
+        # key can learn whether another key recently sent the same prefix
+        # (cached_tokens, or just latency). Always overwritten, so a client
+        # cannot pick another key's salt; keyed by the backend token, so it
+        # cannot be computed from the key id alone.
+        b_body["cache_salt"] = hmac.new(b_cfg["token"].encode(),
+            str(user["id"]).encode(), hashlib.sha256).hexdigest()
 
     if f_req.content_type == "application/json":
         b_body = json.dumps(b_body)
