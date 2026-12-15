@@ -237,7 +237,7 @@ class TestRealtimeHandshake(RealtimeTestCase):
 
 class TestRealtimeSession(RealtimeTestCase):
     async def audio_seconds(self):
-        async with self.client.request("GET", "/metrics") as res:
+        async with self.metrics_get() as res:
             parsed = _parse_metrics(await res.text())
         for line in parsed.get("llmproxy_audio_seconds_total", []):
             if 'model="myrealtime"' in line:

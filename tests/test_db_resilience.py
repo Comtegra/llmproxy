@@ -190,11 +190,13 @@ class TestGate(aiohttp.test_utils.AioHTTPTestCase):
 
     async def get_application(self):
         self.db_fd, self.db_path = tempfile.mkstemp()
+        self.metrics_port = aiohttp.test_utils.unused_port()
         return await create_app({
             "timeout_connect": 1,
             "timeout_read": 1,
             "db": {"uri": "sqlite://%s" % self.db_path},
             "backends": {},
+            "metrics": {"host": "127.0.0.1", "port": self.metrics_port},
         })
 
     async def test_readyz_ok_when_healthy(self):
@@ -207,8 +209,13 @@ class TestGate(aiohttp.test_utils.AioHTTPTestCase):
         res = await self.client.get("/readyz")
         self.assertEqual(res.status, 503)
 
-        res = await self.client.get("/metrics")
+        res = await self.client.get("/livez")
         self.assertEqual(res.status, 200)
+
+        async with aiohttp.ClientSession() as s:
+            async with s.get("http://127.0.0.1:%d/metrics"
+                    % self.metrics_port) as res:
+                self.assertEqual(res.status, 200)
 
         res = await self.client.post("/v1/chat/completions",
             json={"model": "x", "messages": []},

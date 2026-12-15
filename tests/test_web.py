@@ -55,7 +55,7 @@ class TestWeb(LLMProxyAppTestCase):
             {"product": "myweb/cpu/web_query", "quantity": 1}])
 
     async def metric(self, name):
-        async with self.client.get("/metrics") as res:
+        async with self.metrics_get() as res:
             parsed = _parse_metrics(await res.text())
         for line in parsed.get(name, []):
             if 'model="myweb"' in line:

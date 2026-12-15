@@ -19,7 +19,7 @@ metadata:
 spec:
   podMetricsEndpoints:
     - port: metrics
-      # The container port named "metrics" ([metrics] port = 9090): declare
+      # The container port named "metrics" ([metrics] port, default 9090): declare
       # it in the Deployment (containerPort: 9090, name: metrics).
       # If it uses a numeric port, use:
       #   targetPort: 9090

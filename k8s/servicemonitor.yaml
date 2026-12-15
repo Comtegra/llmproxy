@@ -53,7 +53,7 @@ spec:
       app: llm-billing-proxy
   endpoints:
     - port: metrics
-      # The Service port named "metrics" ([metrics] port = 9090).
+      # The Service port named "metrics" ([metrics] port, default 9090).
       # If it uses a numeric port, replace with:
       #   targetPort: 9090
       path: /metrics

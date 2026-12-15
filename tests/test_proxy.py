@@ -1,4 +1,5 @@
 import asyncio
+import contextlib
 import gc
 import hashlib
 import importlib
@@ -19,6 +20,7 @@ import aiohttp.test_utils
 import prometheus_client
 
 from llmproxy import auth, config, ratelimit
+from llmproxy import app as app_module
 from llmproxy.app import create_app, reload_config
 from llmproxy.db import get_db
 
@@ -50,14 +52,24 @@ class LLMProxyAppTestCase(aiohttp.test_utils.AioHTTPTestCase):
         os.close(self.db_fd)
         os.unlink(self.db_path)
 
+    @contextlib.asynccontextmanager
+    async def metrics_get(self, **kwargs):
+        """GET the metrics endpoint on its own listener (never the API)."""
+        async with aiohttp.ClientSession() as s:
+            async with s.get("http://127.0.0.1:%d/metrics" % self.metrics_port,
+                    **kwargs) as res:
+                yield res
+
     async def get_application(self):
         self.db_fd, self.db_path = tempfile.mkstemp()
+        self.metrics_port = aiohttp.test_utils.unused_port()
 
         url = "http://%s:%d" % (self.backend.host, self.backend.port)
         app = await create_app({
             "timeout_connect": 1,
             "timeout_read": 1,
             "max_json_body": 1024 * 1024,
+            "metrics": {"host": "127.0.0.1", "port": self.metrics_port},
             "db": {"uri": "sqlite://%s" % self.db_path},
             # All backends point at the one mock server; each non-chat type
             # gets its own alias so the endpoint/type check lets it through.
@@ -1303,7 +1315,7 @@ def _parse_metrics(text):
 class TestMetrics(LLMProxyAppTestCase):
     async def test_metrics_endpoint_exists(self):
         """The /metrics endpoint returns 200 and Prometheus content type."""
-        async with self.client.request("GET", "/metrics") as res:
+        async with self.metrics_get() as res:
             self.assertEqual(res.status, 200)
             self.assertIn("text/plain", res.headers.get("Content-Type", ""))
 
@@ -1317,7 +1329,7 @@ class TestMetrics(LLMProxyAppTestCase):
             self.assertEqual(res.status, 200)
 
         # Scrape metrics.
-        async with self.client.request("GET", "/metrics") as res:
+        async with self.metrics_get() as res:
             self.assertEqual(res.status, 200)
             text = await res.text()
 
@@ -1342,7 +1354,7 @@ class TestMetrics(LLMProxyAppTestCase):
                 headers={"Authorization": "Bearer badtoken"}, json=body) as res:
             self.assertEqual(res.status, 401)
 
-        async with self.client.request("GET", "/metrics") as res:
+        async with self.metrics_get() as res:
             text = await res.text()
 
         parsed = _parse_metrics(text)
@@ -1361,7 +1373,7 @@ class TestMetrics(LLMProxyAppTestCase):
                 headers={"Authorization": "Bearer mytoken"}, json=body) as res:
             self.assertEqual(res.status, 200)
 
-        async with self.client.request("GET", "/metrics") as res:
+        async with self.metrics_get() as res:
             text = await res.text()
 
         parsed = _parse_metrics(text)
@@ -1382,7 +1394,7 @@ class TestMetrics(LLMProxyAppTestCase):
                 headers={"Authorization": "Bearer mytoken"}, json=body) as res:
             self.assertEqual(res.status, 200)
 
-        async with self.client.request("GET", "/metrics") as res:
+        async with self.metrics_get() as res:
             text = await res.text()
 
         parsed = _parse_metrics(text)
@@ -1408,7 +1420,7 @@ class TestMetrics(LLMProxyAppTestCase):
                 headers={"Authorization": "Bearer mytoken"}, json=body) as res:
             self.assertEqual(res.status, 200)
 
-        async with self.client.request("GET", "/metrics") as res:
+        async with self.metrics_get() as res:
             text = await res.text()
 
         # Histograms produce _bucket, _sum, and _count series.
@@ -1418,7 +1430,7 @@ class TestMetrics(LLMProxyAppTestCase):
 
     async def test_metrics_contain_active_requests_gauge(self):
         """The active requests gauge is present (value 0 when idle)."""
-        async with self.client.request("GET", "/metrics") as res:
+        async with self.metrics_get() as res:
             text = await res.text()
 
         self.assertIn("llmproxy_active_requests", text)
@@ -1433,7 +1445,7 @@ class TestMetrics(LLMProxyAppTestCase):
                 headers={"Authorization": "Bearer alicetoken"}, json=body) as res:
             self.assertEqual(res.status, 200)
 
-        async with self.client.request("GET", "/metrics") as res:
+        async with self.metrics_get() as res:
             parsed = _parse_metrics(await res.text())
 
         # Unique user+model combination for this test, so the exact value
@@ -1451,7 +1463,7 @@ class TestMetrics(LLMProxyAppTestCase):
                 headers={"Authorization": "Bearer mytoken"}, json=body) as res:
             self.assertEqual(res.status, 200)
 
-        async with self.client.request("GET", "/metrics") as res:
+        async with self.metrics_get() as res:
             parsed = _parse_metrics(await res.text())
 
         found = any('user="myuser"' in line and 'model="mymodel"' in line
@@ -1474,7 +1486,7 @@ class TestMetrics(LLMProxyAppTestCase):
         task = asyncio.ensure_future(one())
         await asyncio.sleep(0.3)  # the request is in flight (slow backend)
 
-        async with self.client.request("GET", "/metrics") as res:
+        async with self.metrics_get() as res:
             parsed = _parse_metrics(await res.text())
         mid = [line for line in parsed["llmproxy_user_active_requests"]
             if 'user="myuser"' in line and 'model="slowok"' in line]
@@ -1482,7 +1494,7 @@ class TestMetrics(LLMProxyAppTestCase):
         self.assertEqual(float(mid[0].rsplit(" ", 1)[1]), 1.0)
 
         self.assertEqual(await task, 200)
-        async with self.client.request("GET", "/metrics") as res:
+        async with self.metrics_get() as res:
             parsed = _parse_metrics(await res.text())
         after = [line for line in parsed["llmproxy_user_active_requests"]
             if 'user="myuser"' in line and 'model="slowok"' in line]
@@ -1496,7 +1508,7 @@ class TestMetrics(LLMProxyAppTestCase):
         ratelimit.flush()
 
         async def user_count():
-            async with self.client.request("GET", "/metrics") as res:
+            async with self.metrics_get() as res:
                 parsed = _parse_metrics(await res.text())
             line = next((line for line
                     in parsed["llmproxy_user_requests_total"]
@@ -1517,21 +1529,17 @@ class TestMetrics(LLMProxyAppTestCase):
         self.assertEqual(statuses, [200, 429])
         self.assertEqual(await user_count(), before + 1)
 
-    async def test_metrics_endpoint_itself_is_counted(self):
-        """The /metrics scrape is also counted by the middleware."""
-        async with self.client.request("GET", "/metrics") as res:
+    async def test_scrape_is_not_counted_as_api_traffic(self):
+        """The scrape runs on its own listener, outside the API middleware."""
+        async with self.metrics_get() as res:
             self.assertEqual(res.status, 200)
 
-        async with self.client.request("GET", "/metrics") as res:
+        async with self.metrics_get() as res:
             text = await res.text()
 
         parsed = _parse_metrics(text)
-        found = any(
-            'method="GET"' in line
-            and 'path="/metrics"' in line
-            for line in parsed.get("llmproxy_requests_total", [])
-        )
-        self.assertTrue(found, "metrics endpoint not counted")
+        self.assertFalse(any('path="/metrics"' in line
+            for line in parsed.get("llmproxy_requests_total", [])))
 
     async def test_new_endpoints_get_their_own_path_label(self):
         """/v1/messages and /v1/responses are registered routes, so they must be
@@ -1546,7 +1554,7 @@ class TestMetrics(LLMProxyAppTestCase):
                     json=body) as res:
                 self.assertEqual(res.status, 200)
 
-        async with self.client.request("GET", "/metrics") as res:
+        async with self.metrics_get() as res:
             parsed = _parse_metrics(await res.text())
 
         lines = parsed.get("llmproxy_requests_total", [])
@@ -1570,7 +1578,7 @@ class TestMetrics(LLMProxyAppTestCase):
             return 0.0
 
         async def scrape():
-            async with self.client.request("GET", "/metrics") as res:
+            async with self.metrics_get() as res:
                 return _parse_metrics(await res.text())
 
         # Mock backend usage is identical stream and non-stream:
@@ -1597,11 +1605,18 @@ class TestMetrics(LLMProxyAppTestCase):
                         self.assertEqual(res.status, 200)
                         await res.read()  # drain streaming body so billing runs
 
-                    after = await scrape()
-                    self.assertEqual(
-                        token_value(after, "prompt") - p0, exp_prompt)
-                    self.assertEqual(
-                        token_value(after, "completion") - c0, exp_completion)
+                    # The billing tail (and with it the token counters)
+                    # can finish just after the response; the scrape is a
+                    # separate connection, so wait for it.
+                    want = (exp_prompt, exp_completion)
+                    for _ in range(100):
+                        after = await scrape()
+                        got = (token_value(after, "prompt") - p0,
+                            token_value(after, "completion") - c0)
+                        if got == want:
+                            break
+                        await asyncio.sleep(0.02)
+                    self.assertEqual(got, want)
 
     async def test_unknown_path_collapses_to_unknown_label(self):
         """An unregistered path must collapse to path="unknown" so a client
@@ -1610,7 +1625,7 @@ class TestMetrics(LLMProxyAppTestCase):
                 headers={"Authorization": "Bearer mytoken"}) as res:
             self.assertEqual(res.status, 404)
 
-        async with self.client.request("GET", "/metrics") as res:
+        async with self.metrics_get() as res:
             parsed = _parse_metrics(await res.text())
 
         lines = parsed.get("llmproxy_requests_total", [])
@@ -1711,17 +1726,17 @@ class TestMetricsExposure(LLMProxyAppTestCase):
                 {"Authorization": "Basic %s" % self.TOKEN},
                 {"Authorization": "Bearer mytoken"}):
             with self.subTest(headers=headers):
-                async with self.client.get("/metrics", headers=headers) as res:
+                async with self.metrics_get(headers=headers) as res:
                     self.assertEqual(res.status, 404)
                     self.assertNotIn("llmproxy_", await res.text())
 
-        async with self.client.get("/metrics", headers={
+        async with self.metrics_get(headers={
                 "Authorization": "Bearer %s" % self.TOKEN}) as res:
             self.assertEqual(res.status, 200)
             self.assertIn("llmproxy_", await res.text())
 
     async def test_metrics_have_no_cors(self):
-        async with self.client.get("/metrics", headers={
+        async with self.metrics_get(headers={
                 "Authorization": "Bearer %s" % self.TOKEN,
                 "Origin": "https://evil.example"}) as res:
             self.assertEqual(res.status, 200)
@@ -1737,7 +1752,7 @@ class TestMetricsExposure(LLMProxyAppTestCase):
     async def test_unknown_method_label_is_bounded(self):
         async with self.client.request("PROPFIND", "/v1/models") as res:
             pass
-        async with self.client.get("/metrics", headers={
+        async with self.metrics_get(headers={
                 "Authorization": "Bearer %s" % self.TOKEN}) as res:
             text = await res.text()
         self.assertNotIn('method="PROPFIND"', text)
@@ -1745,29 +1760,54 @@ class TestMetricsExposure(LLMProxyAppTestCase):
 
 
 class TestMetricsSeparateListener(LLMProxyAppTestCase):
-    """With [metrics] port the API listener does not serve /metrics."""
-
-    async def get_application(self):
-        self.metrics_port = aiohttp.test_utils.unused_port()
-        orig = create_app
-
-        async def patched(cfg):
-            cfg["metrics"] = {"host": "127.0.0.1", "port": self.metrics_port}
-            return await orig(cfg)
-
-        with mock.patch("tests.test_proxy.create_app", patched):
-            return await super().get_application()
+    """The API listener never serves the metrics (LP-02)."""
 
     async def test_metrics_only_on_separate_port(self):
         async with self.client.get("/metrics") as res:
             self.assertEqual(res.status, 404)
 
-        async with aiohttp.ClientSession() as s:
-            async with s.get("http://127.0.0.1:%d/metrics" %
-                    self.metrics_port) as res:
-                self.assertEqual(res.status, 200)
-                self.assertIn("llmproxy_", await res.text())
-                self.assertNotIn("Access-Control-Allow-Origin", res.headers)
+        async with self.metrics_get(headers={
+                "Origin": "https://evil.example"}) as res:
+            self.assertEqual(res.status, 200)
+            self.assertIn("llmproxy_", await res.text())
+            self.assertNotIn("Access-Control-Allow-Origin", res.headers)
+
+    async def test_livez_on_api_port(self):
+        self.app["db_state"].healthy = False
+        async with self.client.get("/livez") as res:
+            self.assertEqual(res.status, 200)
+
+
+class TestMetricsListenerDefaults(unittest.IsolatedAsyncioTestCase):
+    """Without [metrics] host/port the listener still exists, on 0.0.0.0:9090,
+    and a custom path does not bring the metrics back onto the API port."""
+
+    async def asyncSetUp(self):
+        self.db_fd, self.db_path = tempfile.mkstemp()
+
+    async def asyncTearDown(self):
+        os.close(self.db_fd)
+        os.unlink(self.db_path)
+
+    async def _listener(self, metrics_cfg):
+        app = await create_app({"timeout_connect": 1, "timeout_read": 1,
+            "db": {"uri": "sqlite://%s" % self.db_path},
+            "backends": {}, "metrics": metrics_cfg})
+        await app["client"].close()
+        await app["ws_client"].close()
+        self.assertNotIn("/m", {r.canonical for r in app.router.resources()})
+        self.assertNotIn("/metrics",
+            {r.canonical for r in app.router.resources()})
+        return [c for c in app.cleanup_ctx if getattr(c, "func", None)
+            is app_module.metrics_listener_ctx]
+
+    async def test_default_listener(self):
+        (ctx,) = await self._listener({"path": "/m"})
+        self.assertEqual(ctx.keywords,
+            {"host": "0.0.0.0", "port": 9090, "path": "/m"})
+
+    async def test_disabled_means_no_listener(self):
+        self.assertEqual(await self._listener({"enabled": False}), [])
 
 
 class TestServerHeader(LLMProxyAppTestCase):
@@ -1788,13 +1828,14 @@ class TestHardeningConfig(unittest.TestCase):
 
 class TestMetricsConfig(unittest.TestCase):
     def test_validation(self):
-        for bad in ({"port": 0}, {"port": "9090"}, {"host": "0.0.0.0"},
+        for bad in ({"port": 0}, {"port": "9090"}, {"host": ""},
                 {"token": ""}, {"token": 1}, {"path": "metrics"},
                 {"enabled": "yes"}, {"tokne": "x"}):
             with self.subTest(bad=bad), self.assertRaises(config.ConfigError):
                 config.validate({"metrics": bad})
         config.validate({"metrics": {"token": "t", "host": "::", "port": 9090,
             "path": "/m", "enabled": True}})
+        config.validate({"metrics": {"host": "10.0.0.1"}})
 
     def test_token_from_env(self):
         with tempfile.NamedTemporaryFile("w", suffix=".toml") as f:
