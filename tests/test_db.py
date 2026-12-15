@@ -124,3 +124,69 @@ class TestSqliteInit(unittest.IsolatedAsyncioTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestSqliteExpiry(unittest.IsolatedAsyncioTestCase):
+    """LP-01: a key revoked with ``llmproxyctl user update <hash> -e now``
+    must stop matching immediately, not at midnight UTC.
+
+    ctl stores ``expires`` through the isoformat adapter
+    ("2026-11-30T08:50:54.125255+00:00"); the query used to compare that as
+    text with datetime() ("2026-11-30 08:50:55"), where 'T' sorts after ' ',
+    so a key expired earlier the same day still matched.
+    """
+
+    async def asyncSetUp(self):
+        fd, self.path = tempfile.mkstemp()
+        os.close(fd)
+        self.db = await SqliteDatabase.create("sqlite://" + self.path)
+
+    async def asyncTearDown(self):
+        await self.db.close()
+        os.unlink(self.path)
+
+    async def _create(self, expires):
+        await self.db.user_create("ab" * 32, expires, "c")
+        return {"id": (await self.db.user_list("ab" * 32,
+            include_expired=True))[0]["id"]}
+
+    async def test_revoked_now_is_expired(self):
+        import datetime
+        from llmproxy import ctl
+
+        user = await self._create(None)
+        self.assertEqual(len(await self.db.user_list("ab" * 32, exact=True)), 1)
+
+        # Revoke exactly like ctl does, a moment in the past (same UTC day).
+        await self.db.user_update(user, expires=ctl.isodatetime("now")
+            - datetime.timedelta(seconds=1))
+
+        self.assertEqual(await self.db.user_list("ab" * 32, exact=True), [])
+        rows = await self.db.user_list("ab" * 32, include_expired=True)
+        self.assertEqual(rows[0]["status"], "expired")
+
+    async def test_future_expiry_is_active(self):
+        import datetime
+        from llmproxy import ctl
+
+        await self._create(ctl.isodatetime("now")
+            + datetime.timedelta(minutes=5))
+        rows = await self.db.user_list("ab" * 32, exact=True)
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["status"], "active")
+
+    async def test_offset_is_honoured(self):
+        import datetime
+
+        # 30 minutes ago, written with a +05:00 offset: text comparison would
+        # see a wall clock 5 h in the future.
+        tz = datetime.timezone(datetime.timedelta(hours=5))
+        past = (datetime.datetime.now(datetime.UTC)
+            - datetime.timedelta(minutes=30)).astimezone(tz)
+        await self._create(past)
+        self.assertEqual(await self.db.user_list("ab" * 32, exact=True), [])
+
+    async def test_exact_does_not_prefix_match(self):
+        await self._create(None)
+        self.assertEqual(await self.db.user_list("ab" * 16, exact=True), [])
+        self.assertEqual(len(await self.db.user_list("ab" * 16)), 1)

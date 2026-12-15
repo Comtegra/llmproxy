@@ -24,8 +24,9 @@ class _FakeDb:
         self.rows = rows
         self.calls = 0
 
-    async def user_list(self, digest, include_expired=False):
+    async def user_list(self, digest, include_expired=False, exact=False):
         self.calls += 1
+        self.exact = exact
         return list(self.rows)
 
     async def close(self):
@@ -140,14 +141,32 @@ class TestAuthCache(unittest.IsolatedAsyncioTestCase):
                 self.assertLess(auth._normalize_expires(value),
                     datetime.datetime.now(datetime.UTC))
 
-    async def test_unparseable_expires_is_not_cached(self):
+    async def test_unparseable_expires_is_rejected_and_not_cached(self):
         fake = _FakeDb([_row(expires="not-a-date")])
 
-        await self._auth(fake)
-        await self._auth(fake)
+        for _ in range(2):
+            with self.assertRaises(aiohttp.web.HTTPUnauthorized):
+                await self._auth(fake)
 
-        # Never cached, so every request re-queries -- fail safe, not fail open.
+        # Never cached, so every request re-queries -- fail closed.
         self.assertEqual(fake.calls, 2)
+
+    async def test_expired_row_from_database_is_rejected_on_miss(self):
+        # LP-01: the database query is not the only guard. Even if a backend's
+        # filter lets an expired row through, the uncached path rejects it.
+        past = datetime.datetime.now(datetime.UTC) \
+            - datetime.timedelta(seconds=1)
+        for ttl in (0, 5):
+            auth.flush_cache()
+            with self.subTest(ttl=ttl):
+                fake = _FakeDb([_row(expires=past.isoformat())])
+                with self.assertRaises(aiohttp.web.HTTPUnauthorized):
+                    await self._auth(fake, ttl=ttl)
+
+    async def test_auth_lookup_is_exact(self):
+        fake = _FakeDb([_row()])
+        await self._auth(fake)
+        self.assertTrue(fake.exact)
 
     async def test_negative_result_is_cached(self):
         fake = _FakeDb([])
