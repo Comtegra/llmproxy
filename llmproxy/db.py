@@ -205,7 +205,10 @@ class MongoDatabase:
     async def user_create(self, secret_hash, expires=None, comment=None):
         raise NotImplementedError("not implemented for MongoDB")
 
-    async def user_list(self, secret_hash="", include_expired=False):
+    async def user_list(self, secret_hash="", include_expired=False,
+            exact=False):
+        # Mongo always matches the full digest; `exact` is accepted for
+        # interface parity with SQLite.
         import pymongo.errors
 
         if secret_hash == "":
@@ -333,17 +336,30 @@ class SqliteDatabase:
 
         return id_
 
-    async def user_list(self, secret_hash="", include_expired=False):
+    async def user_list(self, secret_hash="", include_expired=False,
+            exact=False):
+        # expires is stored as an ISO 8601 string ("2026-11-30T08:50:54+00:00",
+        # see the adapter above). Comparing it as TEXT with datetime()
+        # ("2026-11-30 08:50:55") is wrong within the same day ('T' sorts after
+        # ' '), which kept a revoked key working until midnight UTC. julianday()
+        # parses both forms, honours the UTC offset, and yields NULL for a value
+        # it cannot parse, so such a key fails closed.
+        #
+        # exact: the auth path matches the full digest. The prefix match (LIKE)
+        # is only for `llmproxyctl user list <hash-prefix>`.
+        secret_cond = "secret = ?" if exact else "secret LIKE ? || '%'"
         try:
             cur = await self.db.execute("""
                 SELECT id, secret, expires,
-                    CASE WHEN CURRENT_TIMESTAMP >= expires THEN 'expired'
-                        ELSE 'active' END AS status,
+                    CASE WHEN expires IS NULL
+                            OR julianday(expires) > julianday('now')
+                        THEN 'active' ELSE 'expired' END AS status,
                     IFNULL(comment, '') AS comment
                 FROM api_key
-                WHERE type = 'LLM' AND secret LIKE ? || '%'
-                    AND (? OR expires > datetime() OR expires IS NULL)
-                """, (secret_hash, include_expired))
+                WHERE type = 'LLM' AND %s
+                    AND (? OR expires IS NULL
+                        OR julianday(expires) > julianday('now'))
+                """ % secret_cond, (secret_hash, include_expired))
         except sqlite3.DatabaseError as e:
             raise DatabaseError(e) from e
 
