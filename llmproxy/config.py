@@ -190,6 +190,17 @@ def validate(cfg):
                 if type(value) is not int or value <= 0:
                     raise ConfigError('Backend "%s" decision_limits.%s must be a positive integer' % (name, key))
 
+        if "cache_salt" in meta:
+            # vLLM >= 0.9 accepts cache_salt on its OpenAI endpoints.
+            if type(meta["cache_salt"]) is not bool:
+                raise ConfigError('Backend "%s" cache_salt must be a boolean'
+                    % name)
+            if meta["cache_salt"] and (meta["type"] != "chat"
+                    or type(meta.get("token")) is not str
+                    or not meta["token"].strip()):
+                raise ConfigError('Backend "%s" cache_salt requires type chat '
+                    "and a token" % name)
+
         if "max_model_len" in meta:
             value = meta["max_model_len"]
             if type(value) is not int or value <= 0:

@@ -1621,6 +1621,41 @@ class TestMetrics(LLMProxyAppTestCase):
             "raw unknown path must not get its own series")
 
 
+class TestCacheSalt(LLMProxyAppTestCase):
+    """LP-06: per-key prefix-cache isolation via vLLM's cache_salt."""
+
+    async def _chat(self, token, extra=None):
+        body = {"model": "mymodel",
+            "messages": [{"role": "user", "content": "hi"}], **(extra or {})}
+        async with self.client.post("/v1/chat/completions", json=body,
+                headers={"Authorization": "Bearer %s" % token}) as res:
+            self.assertEqual(res.status, 200)
+        return self.backend.app["chat_bodies"][-1]
+
+    async def test_salt_per_key_and_not_client_controlled(self):
+        self.app["config"]["backends"]["mymodel"]["cache_salt"] = True
+        await self.insert_key("other", "otheruser")
+        a = await self._chat("mytoken", {"cache_salt": "victim-salt"})
+        b = await self._chat("other")
+        a2 = await self._chat("mytoken")
+        self.assertNotEqual(a["cache_salt"], "victim-salt")
+        self.assertNotEqual(a["cache_salt"], b["cache_salt"])
+        self.assertEqual(a["cache_salt"], a2["cache_salt"])
+        self.assertEqual(len(a["cache_salt"]), 64)
+
+    async def test_off_by_default(self):
+        self.assertNotIn("cache_salt", await self._chat("mytoken"))
+
+    def test_config(self):
+        base = {"url": "http://x", "token": "t", "type": "chat"}
+        config.validate({"backends": {"m": {**base, "cache_salt": True}}})
+        for bad in ({"cache_salt": "yes"},
+                {"cache_salt": True, "type": "embedding"},
+                {"cache_salt": True, "token": ""}):
+            with self.subTest(bad=bad), self.assertRaises(config.ConfigError):
+                config.validate({"backends": {"m": {**base, **bad}}})
+
+
 class TestMetricsExposure(LLMProxyAppTestCase):
     """LP-02: /metrics names customers and their live activity."""
 
