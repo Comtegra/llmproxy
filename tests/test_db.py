@@ -190,3 +190,33 @@ class TestSqliteExpiry(unittest.IsolatedAsyncioTestCase):
         await self._create(None)
         self.assertEqual(await self.db.user_list("ab" * 16, exact=True), [])
         self.assertEqual(len(await self.db.user_list("ab" * 16)), 1)
+
+
+class TestSqliteCommitFailure(unittest.IsolatedAsyncioTestCase):
+    """A failed COMMIT must raise DatabaseError (billing fails loud) rather
+    than an untranslated sqlite3 error that drops the record."""
+
+    async def asyncSetUp(self):
+        fd, self.path = tempfile.mkstemp()
+        os.close(fd)
+        self.db = await SqliteDatabase.create("sqlite://" + self.path)
+
+    async def asyncTearDown(self):
+        await self.db.close()
+        os.unlink(self.path)
+
+    async def test_commit_error_is_database_error(self):
+        import datetime
+        from unittest import mock
+        from llmproxy.db import DatabaseError
+
+        failing = mock.AsyncMock(
+            side_effect=sqlite3.OperationalError("database or disk is full"))
+        with mock.patch.object(self.db.db, "commit", failing):
+            with self.assertRaises(DatabaseError):
+                await self.db.billing_record_add({"id": "u"},
+                    datetime.datetime.now(datetime.UTC), {"p": 1}, "rid")
+            with self.assertRaises(DatabaseError):
+                await self.db.user_create("cd" * 32)
+            with self.assertRaises(DatabaseError):
+                await self.db.user_update({"id": "x"}, comment="c")
