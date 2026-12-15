@@ -506,8 +506,9 @@ directions and adds the gateway around them:
   backend session is closed. Sessions use their own connection pool, so they
   cannot starve the HTTP endpoints; at most `realtime_max_sessions`
   (top-level, default 100) are open at once, further handshakes get 503
-  with `Retry-After`. Bound sessions per API key with
-  `[backends.<name>.rate_limit] concurrency`. A request without the
+  with `Retry-After`. One API key may hold at most
+  `realtime_max_sessions_per_key` (default 10) sessions, further handshakes
+  get 429; `[backends.<name>.rate_limit] concurrency` can lower that. A request without the
   WebSocket upgrade is a 400 and never opens a backend session.
 * **Provenance** — the 101 carries `X-AI-Generated` (transcripts derive from
   the input audio — the Art. 50(2) no-substantial-alteration carve-out — so

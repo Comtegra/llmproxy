@@ -16,6 +16,8 @@ timeout_read = 60  # response timeout (global default sock_read; override per-ba
 # Realtime (WebSocket) sessions open at once, all realtime backends together.
 # They have their own connection pool; a handshake over the limit gets 503.
 #realtime_max_sessions = 100
+# ... and per API key (on top of any [rate_limit] concurrency); over it: 429.
+#realtime_max_sessions_per_key = 10
 
 # Maximum accepted request body size in bytes. Default is 2 GiB so audio and
 # PDF uploads work; lower it if this proxy only serves text endpoints.
