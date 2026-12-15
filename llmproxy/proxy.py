@@ -25,6 +25,11 @@ CONTEXT_LENGTH_MARKERS = (
 )
 
 
+# Multipart fields that must not repeat: the ones the proxy routes, checks
+# or bills by.
+SINGLE_MULTIPART_FIELDS = ("model", "file", "response_format", "stream")
+
+
 def looks_like_context_length_error(body):
     text = body.decode("utf-8", errors="replace").lower()
     return any(marker in text for marker in CONTEXT_LENGTH_MARKERS)
@@ -132,6 +137,16 @@ async def request(f_req, body_transform=None, user=None, path=None, *,
     if f_req.content_type not in ("application/json", "multipart/form-data"):
         raise aiohttp.web.HTTPUnsupportedMediaType()
     f_body = await _read_body(f_req)
+
+    if f_req.content_type == "multipart/form-data":
+        # A repeated field would let the proxy route, check and bill by the
+        # first copy while the backend reads another (Starlette takes the
+        # last): e.g. model=cheap&model=expensive (LP-05).
+        for key in SINGLE_MULTIPART_FIELDS:
+            if len(f_body.getall(key, [])) > 1:
+                raise errors.bad_request(f_req,
+                    "Invalid value for %r: expected a single field." % key,
+                    param=key)
 
     b_name = f_body.get("model")
     if b_name is None:

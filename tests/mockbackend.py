@@ -118,6 +118,9 @@ async def transcriptions(req):
     # Multipart in. The proxy forces response_format=verbose_json and bills the
     # top-level `duration`. Fractional on purpose to exercise Decimal handling.
     post = await req.post()
+    req.app["transcription_forms"].append(
+        {k: [v if isinstance(v, str) else "<file>" for v in post.getall(k)]
+            for k in post})
 
     if post.get("_omit_duration"):
         # Simulate a backend that fails to report a billable duration.
@@ -485,6 +488,7 @@ def create_app():
     app["decision_calls"] = []
     app["decision_control"] = {}
     app["marker_forms"] = []
+    app["transcription_forms"] = []
     app["marker_jobs"] = {}
     app["marker_polls"] = []
     app["marker_claims"] = []
