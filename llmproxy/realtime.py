@@ -70,6 +70,10 @@ IDLE_CLOSE = 1000
 # longer starve the HTTP endpoints, but the proxy still bounds them.
 MAX_SESSIONS_DEFAULT = 100
 
+# Sessions one API key may hold at once (top-level option
+# realtime_max_sessions_per_key), on top of any rate_limit.concurrency.
+MAX_SESSIONS_PER_KEY_DEFAULT = 10
+
 
 def _select_backend(req):
     """Pick the realtime backend for this handshake.
@@ -295,12 +299,25 @@ async def realtime(f_req):
                 anthropic_type="overloaded_error",
                 headers={"Retry-After": "5"})
 
+        # And per API key, also without a configured rate_limit: otherwise
+        # one key's idle sessions could hold every global slot (audit run-2).
+        per_key = app.setdefault("realtime_sessions_per_key", {})
+        key_id = user["id"]
+        key_limit = app["config"].get("realtime_max_sessions_per_key",
+            MAX_SESSIONS_PER_KEY_DEFAULT)
+        if per_key.get(key_id, 0) >= key_limit:
+            raise ratelimit._reject(f_req, "concurrency", key_limit, b_name)
+
         with metrics.track_user_request(user, b_name):
             app["realtime_sessions"] = app.get("realtime_sessions", 0) + 1
+            per_key[key_id] = per_key.get(key_id, 0) + 1
             try:
                 return await _session(f_req, user, b_name, b_cfg)
             finally:
                 app["realtime_sessions"] -= 1
+                per_key[key_id] -= 1
+                if per_key[key_id] <= 0:
+                    del per_key[key_id]
 
 async def _session(f_req, user, b_name, b_cfg):
     app = f_req.app

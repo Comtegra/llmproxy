@@ -608,6 +608,23 @@ class TestRealtimeResourceLimits(RealtimeTestCase):
             for ws in sessions:
                 await ws.close()
 
+    async def test_per_key_session_limit_is_429(self):
+        self.app["config"]["realtime_max_sessions_per_key"] = 1
+        await self.insert_key("otherkey", "otheruser")
+        first = await self.client.ws_connect("/v1/realtime",
+            headers=self.AUTH)
+        try:
+            with self.assertRaises(aiohttp.WSServerHandshakeError) as caught:
+                await self.client.ws_connect("/v1/realtime",
+                    headers=self.AUTH)
+            self.assertEqual(caught.exception.status, 429)
+            # Another key is not affected.
+            other = await self.client.ws_connect("/v1/realtime",
+                headers={"Authorization": "Bearer otherkey"})
+            await other.close()
+        finally:
+            await first.close()
+
     async def test_realtime_uses_its_own_pool(self):
         self.assertIsNot(self.app["ws_client"], self.app["client"])
         self.assertIsInstance(self.app["client"].cookie_jar,
@@ -623,9 +640,10 @@ class TestRealtimeLimitConfig(unittest.TestCase):
                     self.assertRaises(config.ConfigError):
                 config.validate({"backends": {"r": {**backend,
                     "idle_timeout": bad}}})
-        for bad in (0, -1, "5", 1.5, True):
-            with self.subTest(realtime_max_sessions=bad), \
-                    self.assertRaises(config.ConfigError):
-                config.validate({"realtime_max_sessions": bad})
+        for key in ("realtime_max_sessions", "realtime_max_sessions_per_key"):
+            for bad in (0, -1, "5", 1.5, True):
+                with self.subTest(key=key, bad=bad), \
+                        self.assertRaises(config.ConfigError):
+                    config.validate({key: bad})
         config.validate({"realtime_max_sessions": 10,
             "backends": {"r": {**backend, "idle_timeout": 60}}})
