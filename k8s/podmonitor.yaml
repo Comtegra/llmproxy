@@ -18,11 +18,19 @@ metadata:
     app: llm-billing-proxy
 spec:
   podMetricsEndpoints:
-    - port: http
-      # If the container port is named "http", use the name above.
+    - port: metrics
+      # The container port named "metrics" ([metrics] port = 9090): declare
+      # it in the Deployment (containerPort: 9090, name: metrics).
       # If it uses a numeric port, use:
-      #   targetPort: 8080
+      #   targetPort: 9090
       path: /metrics
+      # With [metrics] token (LLMPROXY_METRICS_TOKEN), send it from the
+      # same Secret the proxy reads:
+      #authorization:
+      #  type: Bearer
+      #  credentials:
+      #    name: llmproxy-metrics
+      #    key: token
       interval: 15s
       scrapeTimeout: 10s
   selector:

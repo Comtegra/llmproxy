@@ -7,9 +7,9 @@
 #       scheme: http                # use https if TLS is enabled
 #       metrics_path: /metrics      # default; override via config.toml [metrics] path
 #       static_configs:
-#         - targets: ["llm-billing-proxy:8080"]
+#         - targets: ["llm-billing-proxy:9090"]
 #           # If running multiple replicas, list them all:
-#           # targets: ["llmproxy-0:8080", "llmproxy-1:8080"]
+#           # targets: ["llmproxy-0:9090", "llmproxy-1:9090"]
 
 scrape_configs:
   - job_name: "llmproxy"
@@ -18,4 +18,4 @@ scrape_configs:
     scrape_interval: 15s
     scrape_timeout: 10s
     static_configs:
-      - targets: ["llm-billing-proxy:8080"]
+      - targets: ["llm-billing-proxy:9090"]

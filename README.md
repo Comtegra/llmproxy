@@ -530,7 +530,18 @@ Metrics are controlled by the `[metrics]` section in
 [metrics]
 enabled = true        # set to false to disable the /metrics endpoint
 path = "/metrics"     # path under which metrics are served
+port = 9090           # serve metrics on a separate listener, not the API port
+#host = "0.0.0.0"     # bind address of that listener (requires port)
+#token = "..."        # bearer token the scraper must send; else 404
 ```
+
+**Do not expose the metrics to API clients.** The `user` labels name every
+API key's owner and show who is using which model right now. Without `port`
+the endpoint shares the API listener, so anyone who can reach the API can
+read it unless the ingress blocks the path. Set `port` (and keep that port
+out of the public Service/Ingress), set a `token` (or the
+`LLMPROXY_METRICS_TOKEN` env var), or both. The endpoint never sends CORS
+headers. A scrape without the right token gets `404`.
 
 ### Available metrics
 
@@ -561,8 +572,11 @@ path = "/metrics"     # path under which metrics are served
 If you run Prometheus Operator (kube-prometheus-stack), the full path
 from deploy to Grafana is:
 
-1. **Deploy** the new llmproxy version — the `/metrics` endpoint is
-   active on port 8080 by default.
+1. **Deploy** the new llmproxy version with `[metrics] port = 9090` and
+   add a `metrics` port (9090) to the Service. Do not route that port from
+   the Ingress. With a `token`, store it in a Secret, pass it to the proxy
+   as `LLMPROXY_METRICS_TOKEN`, and reference the same Secret in the
+   ServiceMonitor's `authorization` (see the manifests).
 
 2. **Create a ServiceMonitor** so Prometheus Operator automatically
    starts scraping:
@@ -610,7 +624,7 @@ scrape_configs:
   - job_name: "llmproxy"
     metrics_path: /metrics
     static_configs:
-      - targets: ["llm-billing-proxy:8080"]
+      - targets: ["llm-billing-proxy:9090"]
 ```
 
 See [examples/prometheus-scrape.yml](examples/prometheus-scrape.yml) for
@@ -781,8 +795,9 @@ with an error, so a wrong URI still fails loudly. MongoDB clients use
 
 In Kubernetes, point the readiness probe and a startup probe at `/readyz`.
 Keep the startup probe window (`periodSeconds` x `failureThreshold`) longer
-than `db.startup_timeout`, and keep liveness on `/metrics` so a database
-outage never restarts the container.
+than `db.startup_timeout`, and keep liveness on `/metrics` (on the metrics
+port when `[metrics] port` is set; with a token, use a `tcpSocket` probe
+instead) so a database outage never restarts the container.
 
 ```toml
 [db]

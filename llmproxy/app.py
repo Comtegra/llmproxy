@@ -61,6 +61,10 @@ async def add_request_id_header(req, handler):
 
 @aiohttp.web.middleware
 async def add_cors_headers(req, handler):
+    # The metrics endpoint is for a scraper, never for a browser: no CORS
+    # headers, so a web page cannot read it cross-origin (LP-02).
+    if req.match_info.handler is metrics.metrics_handler:
+        return await handler(req)
     try:
         res = await handler(req)
     except aiohttp.web.HTTPMethodNotAllowed as e:
@@ -128,6 +132,26 @@ async def limit_request_body(req, handler):
             raise aiohttp.web.HTTPRequestEntityTooLarge(
                 limit, req.content_length)
     return await handler(req)
+
+
+async def metrics_listener_ctx(app, *, host, port, path):
+    """Serve the metrics endpoint on its own listener for the app's lifetime.
+
+    A bare application: no CORS, no request metrics, no database gate --
+    only the scrape route (still behind [metrics] token when one is set)."""
+    m_app = aiohttp.web.Application()
+    m_app["config"] = app["config"]
+    m_app.add_routes([aiohttp.web.get(path, metrics.metrics_handler)])
+    runner = aiohttp.web.AppRunner(m_app, access_log=None)
+    await runner.setup()
+    site = aiohttp.web.TCPSite(runner, host, port)
+    await site.start()
+    app["metrics_runner"] = runner
+    logging.info("Metrics served on %s:%d%s", host, port, path)
+    try:
+        yield
+    finally:
+        await runner.cleanup()
 
 
 def reload_config(app):
@@ -220,9 +244,12 @@ async def create_app(cfg):
 
     # Prometheus metrics endpoint.  The path is configurable; defaults
     # to "/metrics".  When disabled the endpoint is simply not registered.
+    # With [metrics] port it is served ONLY on that separate listener (one
+    # the public ingress does not route to), not on the API port (LP-02).
     metrics_cfg = cfg.get("metrics", {})
-    if metrics_cfg.get("enabled", True):
-        metrics_path = metrics_cfg.get("path", "/metrics")
+    metrics_path = metrics_cfg.get("path", "/metrics")
+    metrics_enabled = metrics_cfg.get("enabled", True)
+    if metrics_enabled and "port" not in metrics_cfg:
         routes.append(aiohttp.web.get(metrics_path, metrics.metrics_handler))
 
     app.add_routes(routes)
@@ -250,6 +277,11 @@ async def create_app(cfg):
             raise config.ConfigError("billing_buffer.dir %r is not writable: "
                 "%s" % (bb_cfg["dir"], e)) from e
         app["billing_buffer"] = buffer
+
+    if metrics_enabled and "port" in metrics_cfg:
+        app.cleanup_ctx.append(functools.partial(metrics_listener_ctx,
+            host=metrics_cfg.get("host", "0.0.0.0"), port=metrics_cfg["port"],
+            path=metrics_path))
 
     await health.check_db(app)
     app.cleanup_ctx.append(health.monitor_ctx)

@@ -72,6 +72,8 @@ def validate(cfg):
                 raise ConfigError(
                     "provenance.generator must be a non-empty string")
 
+    _validate_metrics(cfg.get("metrics", {}))
+
     db = cfg.get("db", {})
     for key in ("startup_timeout", "health_interval"):
         if key in db:
@@ -214,6 +216,30 @@ def validate(cfg):
                 raise ConfigError('Backend "%s" reserve must be below default budget' % name)
 
 
+METRICS_OPTIONS = ("enabled", "path", "token", "host", "port")
+
+
+def _validate_metrics(m):
+    if type(m) is not dict:
+        raise ConfigError("metrics must be a table")
+    if set(m) - set(METRICS_OPTIONS):
+        raise ConfigError("metrics contains unknown options: %s" %
+            ", ".join(sorted(set(m) - set(METRICS_OPTIONS))))
+    if "enabled" in m and type(m["enabled"]) is not bool:
+        raise ConfigError("metrics.enabled must be a boolean")
+    if "path" in m and (type(m["path"]) is not str
+            or not m["path"].startswith("/")):
+        raise ConfigError("metrics.path must be a string starting with /")
+    for key in ("token", "host"):
+        if key in m and (type(m[key]) is not str or not m[key].strip()):
+            raise ConfigError("metrics.%s must be a non-empty string" % key)
+    if "port" in m and (type(m["port"]) is not int
+            or not 0 < m["port"] < 65536):
+        raise ConfigError("metrics.port must be a port number")
+    if "host" in m and "port" not in m:
+        raise ConfigError("metrics.host requires metrics.port")
+
+
 def _validate_vision_models(models, backends):
     """[files] vision_models: the chat models a file conversion may use.
 
@@ -323,6 +349,15 @@ def load(path=None, create=False):
             cfg["db"]["uri"] = db_uri
             print("Loaded database URI from the LLMPROXY_DB_URI env var",
                 file=sys.stderr)
+
+        # Like the DB URI, the scrape token is a secret and is better kept
+        # in the environment (a Kubernetes Secret) than in the config map.
+        if metrics_token := os.environ.get("LLMPROXY_METRICS_TOKEN"):
+            if "metrics" not in cfg:
+                cfg["metrics"] = {}
+            cfg["metrics"]["token"] = metrics_token
+            print("Loaded metrics token from the LLMPROXY_METRICS_TOKEN env "
+                "var", file=sys.stderr)
 
         validate(cfg)
 

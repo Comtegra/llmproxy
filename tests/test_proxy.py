@@ -1581,6 +1581,100 @@ class TestMetrics(LLMProxyAppTestCase):
             "raw unknown path must not get its own series")
 
 
+class TestMetricsExposure(LLMProxyAppTestCase):
+    """LP-02: /metrics names customers and their live activity."""
+
+    TOKEN = "scrape-secret"
+
+    async def get_application(self):
+        app = await super().get_application()
+        app["config"]["metrics"] = {"token": self.TOKEN}
+        return app
+
+    async def test_metrics_require_token(self):
+        for headers in ({}, {"Authorization": "Bearer wrong"},
+                {"Authorization": "Basic %s" % self.TOKEN},
+                {"Authorization": "Bearer mytoken"}):
+            with self.subTest(headers=headers):
+                async with self.client.get("/metrics", headers=headers) as res:
+                    self.assertEqual(res.status, 404)
+                    self.assertNotIn("llmproxy_", await res.text())
+
+        async with self.client.get("/metrics", headers={
+                "Authorization": "Bearer %s" % self.TOKEN}) as res:
+            self.assertEqual(res.status, 200)
+            self.assertIn("llmproxy_", await res.text())
+
+    async def test_metrics_have_no_cors(self):
+        async with self.client.get("/metrics", headers={
+                "Authorization": "Bearer %s" % self.TOKEN,
+                "Origin": "https://evil.example"}) as res:
+            self.assertEqual(res.status, 200)
+            self.assertNotIn("Access-Control-Allow-Origin", res.headers)
+
+    async def test_api_still_has_cors(self):
+        self.app["config"]["http_origin"] = "*"
+        async with self.client.get("/v1/models",
+                headers={"Authorization": "Bearer mytoken"}) as res:
+            self.assertEqual(res.headers.get("Access-Control-Allow-Origin"),
+                "*")
+
+    async def test_unknown_method_label_is_bounded(self):
+        async with self.client.request("PROPFIND", "/v1/models") as res:
+            pass
+        async with self.client.get("/metrics", headers={
+                "Authorization": "Bearer %s" % self.TOKEN}) as res:
+            text = await res.text()
+        self.assertNotIn('method="PROPFIND"', text)
+        self.assertIn('method="OTHER"', text)
+
+
+class TestMetricsSeparateListener(LLMProxyAppTestCase):
+    """With [metrics] port the API listener does not serve /metrics."""
+
+    async def get_application(self):
+        self.metrics_port = aiohttp.test_utils.unused_port()
+        orig = create_app
+
+        async def patched(cfg):
+            cfg["metrics"] = {"host": "127.0.0.1", "port": self.metrics_port}
+            return await orig(cfg)
+
+        with mock.patch("tests.test_proxy.create_app", patched):
+            return await super().get_application()
+
+    async def test_metrics_only_on_separate_port(self):
+        async with self.client.get("/metrics") as res:
+            self.assertEqual(res.status, 404)
+
+        async with aiohttp.ClientSession() as s:
+            async with s.get("http://127.0.0.1:%d/metrics" %
+                    self.metrics_port) as res:
+                self.assertEqual(res.status, 200)
+                self.assertIn("llmproxy_", await res.text())
+                self.assertNotIn("Access-Control-Allow-Origin", res.headers)
+
+
+class TestMetricsConfig(unittest.TestCase):
+    def test_validation(self):
+        for bad in ({"port": 0}, {"port": "9090"}, {"host": "0.0.0.0"},
+                {"token": ""}, {"token": 1}, {"path": "metrics"},
+                {"enabled": "yes"}, {"tokne": "x"}):
+            with self.subTest(bad=bad), self.assertRaises(config.ConfigError):
+                config.validate({"metrics": bad})
+        config.validate({"metrics": {"token": "t", "host": "::", "port": 9090,
+            "path": "/m", "enabled": True}})
+
+    def test_token_from_env(self):
+        with tempfile.NamedTemporaryFile("w", suffix=".toml") as f:
+            f.write("[metrics]\n")
+            f.flush()
+            with mock.patch.dict(os.environ,
+                    {"LLMPROXY_METRICS_TOKEN": "envtok"}):
+                cfg = config.load(f.name)
+        self.assertEqual(cfg["metrics"]["token"], "envtok")
+
+
 class TestRateLimit(LLMProxyAppTestCase):
     """Phase 1 rpm + concurrency: global + per-model, in-memory."""
 

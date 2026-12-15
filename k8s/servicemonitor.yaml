@@ -7,7 +7,8 @@
 #   kubectl apply -f k8s/servicemonitor.yaml
 #
 # Prerequisites:
-#   - llmproxy must be exposed via a Kubernetes Service on port 8080
+#   - llmproxy must be exposed via a Kubernetes Service with a "metrics"
+#     port (9090, [metrics] port) that the Ingress does not route
 #   - The Prometheus instance must select this ServiceMonitor via its
 #     serviceMonitorSelector (see below — adjust the label to match
 #     your Prometheus Operator setup).
@@ -51,10 +52,17 @@ spec:
       # Adjust if your Service uses different labels.
       app: llm-billing-proxy
   endpoints:
-    - port: http
-      # If your Service uses named port "http", use the name above.
+    - port: metrics
+      # The Service port named "metrics" ([metrics] port = 9090).
       # If it uses a numeric port, replace with:
-      #   targetPort: 8080
+      #   targetPort: 9090
       path: /metrics
+      # With [metrics] token (LLMPROXY_METRICS_TOKEN), send it from the
+      # same Secret the proxy reads:
+      #authorization:
+      #  type: Bearer
+      #  credentials:
+      #    name: llmproxy-metrics
+      #    key: token
       interval: 15s
       scrapeTimeout: 10s
