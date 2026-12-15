@@ -9,6 +9,10 @@ port = 8080
 timeout_connect = 5  # connection timeout
 timeout_read = 60  # response timeout (global default sock_read; override per-backend)
 
+# Realtime (WebSocket) sessions open at once, all realtime backends together.
+# They have their own connection pool; a handshake over the limit gets 503.
+#realtime_max_sessions = 100
+
 # Maximum accepted request body size in bytes. Default is 2 GiB so audio and
 # PDF uploads work; lower it if this proxy only serves text endpoints.
 #client_max_size = 2147483648
@@ -249,6 +253,8 @@ uri = "sqlite://db.sqlite"
 #type = "realtime"
 #model = "nvidia/parakeet-tdt-0.6b-v3"  # optional: the model id the backend expects
 #heartbeat = 30               # optional: WS keepalive ping to the backend, seconds
+#idle_timeout = 300           # optional: close a client that sent nothing this long, seconds
+#rate_limit = {concurrency = 4}  # optional: open sessions per API key
 #health_path = "v1/health"    # optional: the STT pod serves health under /v1
 
 # Example text-to-speech backend (/v1/audio/speech, GET /v1/audio/voices).

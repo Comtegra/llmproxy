@@ -474,9 +474,12 @@ directions and adds the gateway around them:
   In session: a backend that rejects the proxy (close 1008, e.g. a wrong
   `token`) is a configuration fault — the client sees close 1011 and the
   log gets a CRITICAL naming the backend; the backend's session limit
-  (close 1013) passes through as 1013. A key that expires mid-session ends
-  it on the next client frame with close 1008 (that frame is not forwarded;
-  segments already in flight still drain and bill).
+  (close 1013) passes through as 1013. The API key is re-checked every
+  second during the session (through the auth cache): a key that expires or
+  is revoked mid-session (`llmproxyctl user update <hash> -e now`, then
+  SIGHUP) ends it with close 1008, also when the client only listens. Nothing
+  is forwarded or billed after that. A database outage does not end live
+  sessions.
 * **Usage metering and billing** — each
   `conversation.item.input_audio_transcription.completed` event is billed as
   its own ONEOFF event (`MODEL/DEVICE/transcription`, the same product shape
@@ -487,11 +490,17 @@ directions and adds the gateway around them:
   never committed is never billed. A completed event without a finite,
   positive `usage.seconds` is never forwarded unbilled: the session ends
   with close 1011 and an ERROR log (as offline transcription's 502).
-* **Timeouts** — the global `timeout_read` does not bound a session (the
-  backend enforces its own session/idle limits). `heartbeat` (default 30 s)
-  is the WebSocket keepalive to the backend. A disconnected client gets a
-  short drain grace (~2 s) so the backend's last reply is still metered,
-  then the backend session is closed.
+* **Timeouts and limits** — the global `timeout_read` does not bound a
+  session. A client that sends no frame for `idle_timeout` seconds (per
+  backend, default 300) is closed with 1000. `heartbeat` (default 30 s) is
+  the WebSocket keepalive to the backend. A disconnected client gets a short
+  drain grace (~2 s) so the backend's last reply is still metered, then the
+  backend session is closed. Sessions use their own connection pool, so they
+  cannot starve the HTTP endpoints; at most `realtime_max_sessions`
+  (top-level, default 100) are open at once, further handshakes get 503
+  with `Retry-After`. Bound sessions per API key with
+  `[backends.<name>.rate_limit] concurrency`. A request without the
+  WebSocket upgrade is a 400 and never opens a backend session.
 * **Provenance** — the 101 carries `X-AI-Generated` (transcripts derive from
   the input audio — the Art. 50(2) no-substantial-alteration carve-out — so
   marking is header-only, like on `/v1/audio/transcriptions`).
@@ -506,6 +515,7 @@ device = "a5000"           # billed product: parakeet-realtime/a5000/transcripti
 type = "realtime"
 model = "nvidia/parakeet-tdt-0.6b-v3"  # optional: the model id the backend expects
 heartbeat = 30             # optional: WS keepalive ping, seconds
+idle_timeout = 300         # optional: close a client silent this long, seconds
 health_path = "v1/health"  # optional: the STT pod serves health under /v1
 ```
 

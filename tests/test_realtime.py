@@ -454,12 +454,12 @@ class TestRealtimeKeyExpiry(RealtimeTestCase):
         self.assertEqual(evt["type"],
             "conversation.item.input_audio_transcription.completed")
 
-        await asyncio.sleep(max(0.0, (expires
-            - datetime.datetime.now(datetime.UTC)).total_seconds()) + 0.2)
-        await ws.send_str(json.dumps({"type": "input_audio_buffer.commit"}))
-        msg = await ws.receive()
+        # The session ends on its own once the key expires, without the
+        # client sending anything (a receive-only session expires too).
+        msg = await asyncio.wait_for(ws.receive(), timeout=5)
         self.assertEqual(msg.type, aiohttp.WSMsgType.CLOSE)
         self.assertEqual(msg.data, 1008)
+        self.assertGreaterEqual(datetime.datetime.now(datetime.UTC), expires)
         await ws.close()
 
         self.assertEqual(len(self.backend.app["ws_records"][-1]["frames"]), 1)
@@ -509,3 +509,123 @@ class TestRealtimeRateLimits(RealtimeTestCase):
             body = await resp.json()
             self.assertEqual(body["error"]["code"], "rate_limit_exceeded")
         self.assertEqual(len(self.backend.app["ws_records"]), 1)
+
+
+class TestRealtimeRevocation(RealtimeTestCase):
+    """LP-03: a key revoked while a session is open ends that session."""
+
+    async def _revoke(self, key_id):
+        from llmproxy import auth, ctl
+        db = await get_db(self.app["config"]["db"]["uri"])
+        await db.user_update({"id": key_id}, expires=ctl.isodatetime("now")
+            - datetime.timedelta(seconds=1))
+        await db.close()
+        # What SIGHUP does (reload_config): drop the cached lookups.
+        auth.flush_cache()
+
+    async def test_revoked_key_closes_live_session(self):
+        await self.insert_key("revokeme", "revuser")
+        ws = await self.client.ws_connect("/v1/realtime",
+            headers={"Authorization": "Bearer revokeme"})
+        await ws.send_str(json.dumps({"type": "input_audio_buffer.commit"}))
+        self.assertEqual(json.loads((await ws.receive()).data)["type"],
+            "conversation.item.input_audio_transcription.completed")
+
+        await self._revoke("revuser")
+
+        # Closed by the proxy within the re-auth interval, without the
+        # client sending anything.
+        msg = await asyncio.wait_for(ws.receive(), timeout=5)
+        self.assertEqual(msg.type, aiohttp.WSMsgType.CLOSE)
+        self.assertEqual(msg.data, 1008)
+        await ws.close()
+
+        # Exactly the segment from before the revocation is billed.
+        self.assertListEqual(await self.get_events(), [
+            {"product": "myrealtime/none/transcription", "quantity": 3.7},
+        ])
+        # New handshakes are refused as well.
+        status, _ = await self.error_body(
+            headers={"Authorization": "Bearer revokeme"})
+        self.assertEqual(status, 401)
+
+    async def test_database_outage_keeps_live_session(self):
+        from llmproxy import auth
+        await self.insert_key("dbdown", "dbuser")
+        ws = await self.client.ws_connect("/v1/realtime",
+            headers={"Authorization": "Bearer dbdown"})
+        try:
+            auth.flush_cache()
+            with mock.patch.object(auth, "_lookup", mock.AsyncMock(
+                    side_effect=aiohttp.web.HTTPServiceUnavailable())):
+                await asyncio.sleep(1.5)
+                await ws.send_str(json.dumps(
+                    {"type": "session.update", "session": {}}))
+                msg = await asyncio.wait_for(ws.receive(), timeout=5)
+                self.assertEqual(json.loads(msg.data)["type"],
+                    "session.update")
+        finally:
+            await ws.close()
+
+
+class TestRealtimeResourceLimits(RealtimeTestCase):
+    """LP-11: idle sessions must not exhaust shared resources."""
+
+    async def test_plain_get_does_not_open_a_backend_session(self):
+        async with self.client.get("/v1/realtime", headers=self.AUTH) as res:
+            self.assertEqual(res.status, 400)
+        self.assertEqual(self.backend.app["ws_records"], [])
+
+    async def test_idle_client_is_disconnected(self):
+        self.app["config"]["backends"]["myrealtime"]["idle_timeout"] = 0.5
+        ws = await self.client.ws_connect("/v1/realtime", headers=self.AUTH)
+        msg = await asyncio.wait_for(ws.receive(), timeout=5)
+        self.assertEqual(msg.type, aiohttp.WSMsgType.CLOSE)
+        self.assertEqual(msg.data, 1000)
+        await ws.close()
+
+    async def test_session_limit_is_503_and_http_is_unaffected(self):
+        self.app["config"]["realtime_max_sessions"] = 2
+        sessions = [await self.client.ws_connect("/v1/realtime",
+            headers=self.AUTH) for _ in range(2)]
+        try:
+            async with self.client.get("/v1/realtime",
+                    headers={**self.AUTH, "Connection": "Upgrade",
+                        "Upgrade": "websocket", "Sec-WebSocket-Version": "13",
+                        "Sec-WebSocket-Key": "dGhlIHNhbXBsZSBub25jZQ=="}
+                    ) as res:
+                self.assertEqual(res.status, 503)
+                self.assertEqual(res.headers["Retry-After"], "5")
+            self.assertEqual(len(self.backend.app["ws_records"]), 2)
+
+            # Chat goes through a different connection pool.
+            async with self.client.post("/v1/chat/completions",
+                    headers=self.AUTH, json={"model": "mymodel",
+                        "messages": [{"role": "user", "content": "hi"}]}
+                    ) as res:
+                self.assertEqual(res.status, 200)
+        finally:
+            for ws in sessions:
+                await ws.close()
+
+    async def test_realtime_uses_its_own_pool(self):
+        self.assertIsNot(self.app["ws_client"], self.app["client"])
+        self.assertIsInstance(self.app["client"].cookie_jar,
+            aiohttp.DummyCookieJar)
+
+
+class TestRealtimeLimitConfig(unittest.TestCase):
+    def test_validation(self):
+        backend = {"url": "https://x", "token": "t", "device": "d",
+            "type": "realtime"}
+        for bad in (0, -1, "5", float("inf")):
+            with self.subTest(idle_timeout=bad), \
+                    self.assertRaises(config.ConfigError):
+                config.validate({"backends": {"r": {**backend,
+                    "idle_timeout": bad}}})
+        for bad in (0, -1, "5", 1.5, True):
+            with self.subTest(realtime_max_sessions=bad), \
+                    self.assertRaises(config.ConfigError):
+                config.validate({"realtime_max_sessions": bad})
+        config.validate({"realtime_max_sessions": 10,
+            "backends": {"r": {**backend, "idle_timeout": 60}}})

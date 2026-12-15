@@ -90,8 +90,26 @@ async def require_auth(req):
     if scheme != "Bearer":
         raise aiohttp.web.HTTPUnauthorized(text="Unsupported authorization scheme")
 
-    digest = hashlib.sha256(token.encode()).hexdigest()
+    return await _lookup(req, hashlib.sha256(token.encode()).hexdigest())
 
+
+async def revalidate(req, user):
+    """Re-check a key that already authenticated a long-lived session.
+
+    Returns the current row (its ``expires`` may have moved), or None once
+    the key is unknown, expired or revoked. Goes through the same cache as
+    require_auth, so it costs a database query at most once per
+    ``auth_cache_ttl`` and sees a SIGHUP flush at once. A database outage
+    does not end a live session: the row it started with is returned."""
+    try:
+        return await _lookup(req, user["secret"])
+    except aiohttp.web.HTTPUnauthorized:
+        return None
+    except aiohttp.web.HTTPServiceUnavailable:
+        return user
+
+
+async def _lookup(req, digest):
     ttl = req.app["config"].get("auth_cache_ttl", DEFAULT_CACHE_TTL)
     now = time.monotonic()
 
