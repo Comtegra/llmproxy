@@ -42,11 +42,19 @@ _concurrency = {}
 _ANON = "__anon__"
 
 
-def flush():
-    """Drop all in-memory counters.
+def flush_windows():
+    """Drop the rpm windows, keep the in-flight counters.
 
-    Wired to SIGHUP (reload_config) so an operator can reset the windows without
-    a restart; also used between tests since the state is module-global."""
+    Wired to SIGHUP (reload_config) so an operator can reset the windows
+    without a restart. The concurrency counters count requests and sessions
+    that are still running: clearing them let new sessions start from 0 while
+    the old ones still held their slots, and the old slots' release then
+    popped the new count (audit run-2, X-d4f5d32f0c)."""
+    _rpm.clear()
+
+
+def flush():
+    """Drop all in-memory counters (tests; the state is module-global)."""
     _rpm.clear()
     _concurrency.clear()
 
