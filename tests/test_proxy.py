@@ -1621,6 +1621,46 @@ class TestMetrics(LLMProxyAppTestCase):
             "raw unknown path must not get its own series")
 
 
+class TestResponseBodyCap(LLMProxyAppTestCase):
+    """Audit run-2: non-streaming replies are read with a cap, not whole."""
+
+    AUTH = {"Authorization": "Bearer mytoken"}
+
+    async def test_oversized_replies_are_502_and_unbilled(self):
+        self.app["config"]["max_response_body"] = 16
+        chat = {"model": "mymodel",
+            "messages": [{"role": "user", "content": "hi"}]}
+        for path, body in (("/v1/chat/completions", chat),
+                ("/v1/embeddings", {"model": "myembedding", "input": "x"})):
+            with self.subTest(path=path):
+                async with self.client.post(path, json=body,
+                        headers=self.AUTH) as res:
+                    self.assertEqual(res.status, 502)
+        self.assertListEqual(await self.get_events(), [])
+
+    async def test_default_cap_allows_normal_replies(self):
+        async with self.client.post("/v1/chat/completions", headers=self.AUTH,
+                json={"model": "mymodel",
+                    "messages": [{"role": "user", "content": "hi"}]}) as res:
+            self.assertEqual(res.status, 200)
+
+    async def test_sync_conversion_uses_the_poll_cap(self):
+        self.app["config"]["files"] = {"max_poll_response_bytes": 16}
+        form = aiohttp.FormData()
+        form.add_field("model", "mymarker")
+        form.add_field("file", b"%PDF-1.4 fake", filename="a.pdf",
+            content_type="application/pdf")
+        async with self.client.post("/v1/files/convert", data=form,
+                headers=self.AUTH) as res:
+            self.assertEqual(res.status, 502)
+        self.assertListEqual(await self.get_events(), [])
+
+    def test_config(self):
+        for bad in (0, -1, "1", 1.5):
+            with self.subTest(bad=bad), self.assertRaises(config.ConfigError):
+                config.validate({"max_response_body": bad})
+
+
 class TestCacheSalt(LLMProxyAppTestCase):
     """LP-06: per-key prefix-cache isolation via vLLM's cache_salt."""
 
