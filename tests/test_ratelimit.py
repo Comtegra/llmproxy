@@ -191,3 +191,23 @@ class TestRejectBody(unittest.IsolatedAsyncioTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestReloadKeepsInFlight(unittest.IsolatedAsyncioTestCase):
+    """SIGHUP (flush_windows) must not forget requests still in flight."""
+
+    def setUp(self):
+        ratelimit.flush()
+
+    async def test_concurrency_survives_flush_windows(self):
+        cfg = {"rate_limit": {"concurrency": 1, "rpm": 1}}
+        req = _FakeReq(config=cfg)
+        async with ratelimit.slot(req, {"id": "u"}, "m", {}):
+            ratelimit.flush_windows()
+            # The rpm window is reset ...
+            self.assertEqual(ratelimit._rpm, {})
+            # ... but the live slot still counts.
+            with self.assertRaises(aiohttp.web.HTTPTooManyRequests):
+                async with ratelimit.slot(req, {"id": "u"}, "m", {}):
+                    pass
+        self.assertEqual(ratelimit._concurrency, {})

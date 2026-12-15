@@ -189,7 +189,7 @@ def reload_config(app):
     # never has to wait out the TTL or require a restart. The rate-limit windows
     # are flushed too so new limits start from a clean slate.
     auth.flush_cache()
-    ratelimit.flush()
+    ratelimit.flush_windows()
 
     app.logger.info("Config reloaded (auth cache + rate-limit windows "
         "flushed). Configured backends: %s",
