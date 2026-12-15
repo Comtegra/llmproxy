@@ -1,3 +1,5 @@
+-- DEVELOPMENT ONLY: guessable keys (token1..3). Never load into a
+-- database a reachable proxy uses.
 -- Insert example API keys
 
 INSERT INTO api_key (id, secret, type, expires, comment) VALUES
