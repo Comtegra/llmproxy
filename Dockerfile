@@ -1,6 +1,7 @@
-FROM alpine:3.21.3
+FROM alpine:3.23
 
-RUN apk add \
+# upgrade: the base tag lags behind Alpine security fixes
+RUN apk upgrade --no-cache && apk add --no-cache \
 	py3-aiohttp \
 	py3-aiosqlite \
 	py3-gpep517 \

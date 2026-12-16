@@ -4,7 +4,7 @@ stages:
 
 test-job:
   stage: test
-  image: alpine:3.20.3
+  image: alpine:3.23
   dependencies: []
   script:
     - apk add py3-aiohttp py3-aiosqlite py3-prometheus-client py3-yarl
