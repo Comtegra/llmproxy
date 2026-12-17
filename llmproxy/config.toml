@@ -124,7 +124,8 @@ path = "/metrics"
 uri = "sqlite://db.sqlite"
 
 # MongoDB clients default to serverSelectionTimeoutMS=5000 (pymongo's own
-# default is 30 s); set serverSelectionTimeoutMS in the URI to override it.
+# default is 30 s) and socketTimeoutMS=10000 (pymongo's own default is no
+# timeout); set either in the URI to override it.
 
 # Seconds to keep retrying the database at startup (exponential backoff,
 # 1 s -> 30 s) before exiting with an error. Keep the Kubernetes startupProbe

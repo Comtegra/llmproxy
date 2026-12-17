@@ -801,7 +801,10 @@ not kill the proxy.
 **Startup.** The proxy retries the database with exponential backoff (1 s up
 to 30 s) for `db.startup_timeout` seconds (default 300) and only then exits
 with an error, so a wrong URI still fails loudly. MongoDB clients use
-`serverSelectionTimeoutMS=5000` unless the URI sets it.
+`serverSelectionTimeoutMS=5000` and `socketTimeoutMS=10000` unless the URI
+sets them (pymongo's own socket timeout is infinite: a Mongo that stops
+answering without closing the connection would hang requests and the health
+check forever).
 
 **While running.** A background task pings MongoDB every
 `db.health_interval` seconds (default 5). While a ping fails:

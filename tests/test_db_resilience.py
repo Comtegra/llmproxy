@@ -152,6 +152,21 @@ class TestMongoConnect(unittest.IsolatedAsyncioTestCase):
             db.SERVER_SELECTION_TIMEOUT_MS)
         client.close.assert_not_called()
 
+    async def test_default_socket_timeout(self):
+        client = self._client()
+        with mock.patch("motor.motor_asyncio.AsyncIOMotorClient",
+                return_value=client) as ctor:
+            await db.MongoDatabase._connect("mongodb://h/")
+        self.assertEqual(ctor.call_args.kwargs["socketTimeoutMS"],
+            db.SOCKET_TIMEOUT_MS)
+
+    async def test_uri_socket_timeout_wins(self):
+        client = self._client()
+        with mock.patch("motor.motor_asyncio.AsyncIOMotorClient",
+                return_value=client) as ctor:
+            await db.MongoDatabase._connect("mongodb://h/?socketTimeoutMS=1234")
+        self.assertNotIn("socketTimeoutMS", ctor.call_args.kwargs)
+
     async def test_uri_server_selection_timeout_wins(self):
         client = self._client()
         with mock.patch("motor.motor_asyncio.AsyncIOMotorClient",
