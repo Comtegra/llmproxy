@@ -661,11 +661,14 @@ describes the backend requirements and bounded generation limits.
 
 ## Building the image
 
-To build the Docker image, run the following command:
+To build the Docker image locally, run the following command:
 
 ```sh
-docker build -t ghcr.io/comtegra/llmproxy:master .
+docker build -t llmproxy:local .
 ```
+
+Release images are built by CI from release tags. The release process and the
+production rollout are described in [docs/release.md](docs/release.md).
 
 ## Deployment
 
