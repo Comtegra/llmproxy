@@ -19,7 +19,7 @@ Because of that:
 
 - Use plain semver without a `v` prefix: `1.16.0`, not `v1.16.0`.
 - Tag a commit on `master`.
-- Never move, delete or reuse a tag that was pushed. If a release is broken, release a new version.
+- Never move, delete or reuse a release tag that was pushed. If a release is broken, release a new version.
 
 ## Release a new version
 
@@ -34,8 +34,10 @@ Because of that:
    ```
 
 4. In the cluster configuration repository, set the new tag in
-   `080-llmproxy.yaml` (`image: ghcr.io/comtegra/llmproxy:<tag>`). Commit and push.
-5. On the cluster, pull that change, then compare and apply the manifest:
+   `080-llmproxy.yaml` (`image: ghcr.io/comtegra/llmproxy:<tag>`) through a
+   merge request to `main`.
+5. Put the merged `080-llmproxy.yaml` on the machine where you run `kubectl`
+   for the production cluster. Compare and apply the manifest:
 
    ```sh
    kubectl diff -f 080-llmproxy.yaml
@@ -52,6 +54,6 @@ Because of that:
 
 ## Roll back
 
-Set the previous tag in `080-llmproxy.yaml`, commit, push, and repeat steps 5
-and 6 of the release procedure. The previous image stays in GHCR, because tags
+Set the previous tag in `080-llmproxy.yaml` through a merge request, then
+repeat steps 5 and 6 of the release procedure. The previous image stays in GHCR, because tags
 are never reused.
