@@ -18,5 +18,7 @@ jobs:
           push: true
           tags: ${{ steps.metadata.outputs.tags }}
           labels: ${{ steps.metadata.outputs.labels }}
+          build-args: |
+            LLMPROXY_VERSION=${{ github.ref_type == 'tag' && github.ref_name || '' }}
           # no layer cache: "apk upgrade" must run at every release
           cache: false

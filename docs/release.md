@@ -20,6 +20,7 @@ Because of that:
 - Use plain semver without a `v` prefix: `1.16.0`, not `v1.16.0`.
 - Tag a commit on `master`.
 - Never move, delete or reuse a release tag that was pushed. If a release is broken, release a new version.
+- The package version in `pyproject.toml` and `generator_version` in provenance come from the release tag when the image is built, so there is no manual version bump.
 
 ## Release a new version
 
