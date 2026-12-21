@@ -1,0 +1,49 @@
+# Example Ingress that keeps /metrics off the public host.
+#
+# llmproxy serves /metrics on the API port (unless [metrics] port is set),
+# and the `user` labels name every API key's owner and who is using which
+# model right now. Prometheus scrapes the pods directly (servicemonitor.yaml
+# or podmonitor.yaml), never through the Ingress, so the public host does
+# not need the path at all.
+#
+# This second Ingress for the same host takes /metrics and everything under
+# it (pathType Prefix) and allows only 127.0.0.1, so every client gets 403.
+# The longer path wins over the main Ingress's "/".
+#
+#   kubectl apply -f k8s/ingress-metrics-block.yaml
+#
+# Works with ingress-nginx and with Traefik's ingress-nginx provider
+# (kubernetesingressnginx), which honours the same annotation. With another
+# controller use its own deny rule. Check from outside afterwards, including
+# encoded and dotted variants of the path:
+#
+#   for p in /metrics /metrics/ //metrics /./metrics /x/../metrics /%6Detrics; do
+#     curl -s -o /dev/null -w "%{http_code} $p\n" --path-as-is "https://llm.example.com$p"
+#   done
+#
+# Every line must be 403 or 404, never 200.
+
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: llm-billing-proxy-metrics-block
+  namespace: default  # ← change to the namespace where llmproxy runs
+  annotations:
+    nginx.ingress.kubernetes.io/allowlist-source-range: 127.0.0.1/32
+spec:
+  ingressClassName: nginx  # ← the class of your main llmproxy Ingress
+  rules:
+    - host: llm.example.com  # ← the public host of your main llmproxy Ingress
+      http:
+        paths:
+          - path: /metrics
+            pathType: Prefix
+            backend:
+              service:
+                name: llm-billing-proxy
+                port:
+                  name: http
+  tls:
+    - hosts:
+        - llm.example.com  # ← same host and TLS Secret as the main Ingress
+      secretName: llm-billing-proxy-tls
