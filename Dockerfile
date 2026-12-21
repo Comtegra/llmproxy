@@ -10,7 +10,7 @@ RUN apk upgrade --no-cache && apk add --no-cache \
 	py3-pip \
 	py3-prometheus-client \
 	py3-setuptools \
-	py3-setuptools-scm \
+	py3-setuptools_scm \
 	py3-yarl \
 	python3 \
 	sqlite
