@@ -348,6 +348,25 @@ class TestChat(LLMProxyAppTestCase):
 
         self.assertListEqual(await self.get_events(), [])
 
+    async def test_oversized_stream_event_cuts_the_stream(self):
+        # Run-3 #12 / RE-04: one SSE event is read whole, so it has a cap
+        # (max_sse_event_bytes). Over it the stream is cut off -- the
+        # headers are out, so no error status can follow -- and, like a
+        # backend that dies mid-stream, it is not billed.
+        self.app["config"]["max_sse_event_bytes"] = 2 ** 20
+        body = {"model": "mymodel", "stream": True,
+            "_stream_mode": "huge_event",
+            "messages": [{"role": "user", "content": "hi"}]}
+        with self.assertLogs(self.app.logger, level="ERROR") as logs:
+            async with self.client.post("/v1/chat/completions", json=body,
+                    headers={"Authorization": "Bearer mytoken"}) as res:
+                self.assertEqual(res.status, 200)
+                with self.assertRaises(aiohttp.ClientPayloadError):
+                    await res.read()
+        self.assertIn("SSE event larger than 1048576 bytes",
+            "\n".join(logs.output))
+        self.assertListEqual(await self.get_events(), [])
+
     async def test_streaming_response_includes_request_id(self):
         body = {"model": "mymodel", "stream": True,
             "messages": [{"role": "user", "content": "hi"}]}

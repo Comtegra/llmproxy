@@ -85,7 +85,13 @@ async def _chat_stream(req, msg, mode):
     async def send(obj):
         await res.write(b"data: " + json.dumps(obj).encode() + b"\n\n")
 
-    if mode == "split_usage":
+    if mode == "huge_event":
+        # One 2 MiB event, as echo + logprobs make the first one.
+        await send({"choices": [{"delta": {"content": "hi"}}]})
+        await send({"choices": [{"delta": {"content": "x" * 2 ** 21}}]})
+        await send({"choices": [],
+            "usage": {"prompt_tokens": 1, "completion_tokens": 2}})
+    elif mode == "split_usage":
         # Realistic vLLM: content chunk carries finish_reason but NO usage;
         # usage arrives in a SEPARATE trailing chunk with empty choices.
         await send({"choices": [{"delta": {"content": "hi"},

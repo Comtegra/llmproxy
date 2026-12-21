@@ -13,6 +13,11 @@ timeout_read = 60  # response timeout (global default sock_read; override per-ba
 # (default 256 MiB). Above it the client gets 502 and nothing is billed.
 #max_response_body = 268435456
 
+# Largest single event (up to its blank line) of a streamed backend reply,
+# bytes (default 16 MiB). Above it the stream is cut off, unbilled, and
+# counted as a backend error.
+#max_sse_event_bytes = 16777216
+
 # Connections to HTTP backends open at once, all backends together (one shared
 # pool). A request that waits for one longer than timeout_connect gets 504.
 #backend_max_connections = 100

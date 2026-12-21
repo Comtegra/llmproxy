@@ -104,9 +104,10 @@ class TestStreamThroughPrepareDisconnect(unittest.IsolatedAsyncioTestCase):
                 self._d = data
                 self._i = 0
 
-            async def read(self, n):
-                chunk = self._d[self._i:self._i + n]
-                self._i += n
+            async def readany(self):
+                # Network-sized pieces that do not line up with the events.
+                chunk = self._d[self._i:self._i + 7]
+                self._i += 7
                 return chunk
 
         class FakeBackendResp:
