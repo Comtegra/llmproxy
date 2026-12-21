@@ -10,7 +10,10 @@ services:
     #networks: [l3out]  # networks if needed
     #expose: ["8080/tcp"]  # expose if using networks
     #volumes:
-    #  - ./db.sqlite:/db.sqlite  # SQLite DB host path, if needed
+    #  # SQLite: mount a directory, not the file (SQLite also writes a journal
+    #  # next to it). sqlite://db.sqlite resolves to /data/db.sqlite. The
+    #  # directory must be writable by UID 10001: chown 10001:10001 ./data
+    #  - ./data:/data
 
 secrets:
   llm-billing-proxy-config.toml:

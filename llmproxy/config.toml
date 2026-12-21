@@ -98,6 +98,7 @@ path = "/metrics"
 
 # Database URI
 # Absolute (e.g. sqlite:///media/api/db.sqlite) or relative (e.g. sqlite://db.sqlite) URL.
+# In the Docker image a relative path resolves under /data (the working directory).
 # The only supported URL schemas are sqlite and mongodb.
 # May be overriden via LLMPROXY_DB_URI environment variable.
 uri = "sqlite://db.sqlite"

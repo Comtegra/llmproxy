@@ -10,3 +10,14 @@ db.sqlite
 e2e.toml
 e2e.sqlite
 
+
+# Local configs and secrets (config.toml holds backend tokens; it is the
+# fallback path and the target of --create-config)
+/config.toml
+*.sqlite
+venv/
+.env
+*.pem
+*.key
+secrets/
+.claude/settings.local.json
