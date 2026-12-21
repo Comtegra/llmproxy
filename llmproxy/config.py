@@ -46,7 +46,8 @@ def _validate_rate_limit(rl, prefix=""):
 
 def validate(cfg):
     _validate_budget_options(cfg.get("budget", {}), "budget", global_options=True)
-    for key in ("client_max_size", "max_json_body", "max_response_body"):
+    for key in ("client_max_size", "max_json_body", "max_response_body",
+            "max_form_field", "max_form_fields"):
         if key in cfg:
             value = cfg[key]
             if type(value) is not int or value <= 0:

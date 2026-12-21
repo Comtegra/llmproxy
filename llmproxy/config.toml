@@ -30,6 +30,13 @@ timeout_read = 60  # response timeout (global default sock_read; override per-ba
 # Default 32 MiB.
 #max_json_body = 33554432
 
+# Multipart uploads: largest non-file form field (bytes), held in memory, and
+# most parts in one form (file parts included). Files are spooled to disk and
+# only bounded by client_max_size. Over either limit: 413.
+# Defaults 64 KiB and 100.
+#max_form_field = 65536
+#max_form_fields = 100
+
 # Seconds to cache a successful API-key lookup in memory. Without it every
 # request -- including one that is about to be rejected -- costs a database
 # round trip. Default 5; set 0 to disable and query the database every time.
