@@ -39,6 +39,13 @@ timeout_read = 60  # response timeout (global default sock_read; override per-ba
 # SIGHUP flushes the cache, making a revocation take effect at once.
 #auth_cache_ttl = 5
 
+# Maximum API-key database lookups (auth cache misses) running at once. Lookups
+# happen before a key is known to be valid, so this bounds what a flood of
+# random keys can cost (on SQLite one connection and thread each). A request
+# that finds no free slot within 2 seconds gets 503 with Retry-After.
+# Concurrent misses for the same key share one lookup. Default 64; 0 = no cap.
+#auth_max_concurrent_lookups = 64
+
 # Allowed HTTP origins
 # This value will be sent in the Access-Control-Allow-Origin response header.
 http_origin = "*"

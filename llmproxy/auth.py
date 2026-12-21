@@ -1,3 +1,4 @@
+import asyncio
 import collections
 import datetime
 import hashlib
@@ -20,6 +21,36 @@ NEGATIVE_CACHE_TTL = 5
 # The cache is an LRU because digests of *unknown* keys are attacker-controlled:
 # without a cap, negative caching hands over unbounded memory growth.
 CACHE_MAX_ENTRIES = 8192
+
+# Default cap on auth database lookups running at once
+# (auth_max_concurrent_lookups). Lookups happen before the key is known to be
+# valid, so without a cap a flood of random keys opened one SQLite connection
+# (and thread) per request, until thread creation failed and every request,
+# valid or not, got a 500. 0 disables the cap.
+DEFAULT_MAX_LOOKUPS = 64
+
+# How long (seconds) a lookup may wait for a free slot before the request is
+# answered 503 with Retry-After.
+LOOKUP_SLOT_WAIT = 2.0
+
+# (event loop, limit, semaphore); rebuilt when the limit changes on SIGHUP or
+# the loop changes (tests run each case on a fresh loop).
+_lookup_slots = None
+
+# digest -> Future of the database rows, for the lookup currently running for
+# that digest. Concurrent cache misses for the same key wait for it instead of
+# each starting their own query (single-flight).
+_inflight = {}
+
+
+class _LeaderGone(Exception):
+    """The request running a shared lookup went away (cancelled, or failed in
+    an unexpected way) before it produced rows; waiters retry on their own."""
+
+
+class _NoSlot(Exception):
+    """No lookup slot freed up within LOOKUP_SLOT_WAIT."""
+
 
 # digest -> (row | None, expires_at | None, monotonic deadline).
 # row is None for a negative entry; expires_at is kept alongside the row rather
@@ -131,11 +162,8 @@ async def _lookup(req, digest):
 
     metrics.AUTH_CACHE_MISSES_TOTAL.inc()
 
-    # Only on a miss do we need a database connection at all; on the hit path
-    # above the request never opens one.
     try:
-        db = await get_db(req.app["config"]["db"]["uri"], req)
-        rows = await db.user_list(digest, exact=True)
+        rows = await _fetch(req, digest)
     except DatabaseError as e:
         # Nothing has been sent to the client and no backend was called, so
         # rejecting this one request is safe; killing the worker would also
@@ -143,13 +171,18 @@ async def _lookup(req, digest):
         # hitting the same outage, the whole proxy.
         req.app.logger.error("Auth lookup failed, returning 503: %s", e)
         raise health.unavailable(req) from e
+    except _NoSlot:
+        raise health.unavailable(req, "Service temporarily unavailable: "
+            "too many concurrent authentications") from None
 
     if not rows:
         if ttl > 0:
             _cache_put(digest, None, None, min(ttl, NEGATIVE_CACHE_TTL), now)
         raise aiohttp.web.HTTPUnauthorized(text="Incorrect API key")
 
-    row = rows[0]
+    # A copy: rows may be shared with concurrent requests (single-flight), and
+    # a handler mutating its user dict must not affect another request.
+    row = dict(rows[0])
 
     # Expiry is checked here too, not only trusted from the query: the
     # database filter is one implementation per backend (SQLite once compared
@@ -169,3 +202,68 @@ async def _lookup(req, digest):
         _cache_put(digest, dict(row), expires_at, ttl, now)
 
     return row
+
+
+async def _fetch(req, digest):
+    """The database rows for ``digest``, with at most one query per digest in
+    flight: a request that misses while another request is already looking
+    the same digest up waits for that result instead of querying again."""
+    while (fut := _inflight.get(digest)) is not None:
+        try:
+            # shield: a waiter that is cancelled must not cancel the future
+            # every other waiter (and the leader) depends on.
+            return await asyncio.shield(fut)
+        except _LeaderGone:
+            continue
+
+    fut = asyncio.get_running_loop().create_future()
+    _inflight[digest] = fut
+    try:
+        rows = await _query(req, digest)
+    except (DatabaseError, _NoSlot) as e:
+        # The same outcome applies to everyone waiting for this digest.
+        fut.set_exception(e)
+        raise
+    except BaseException:
+        fut.set_exception(_LeaderGone())
+        raise
+    else:
+        fut.set_result(rows)
+        return rows
+    finally:
+        del _inflight[digest]
+        if fut.done() and not fut.cancelled():
+            fut.exception()  # mark retrieved when nobody was waiting
+
+
+async def _query(req, digest):
+    limit = req.app["config"].get("auth_max_concurrent_lookups",
+        DEFAULT_MAX_LOOKUPS)
+    if limit == 0:
+        return await _query_db(req, digest)
+
+    global _lookup_slots
+    loop = asyncio.get_running_loop()
+    if _lookup_slots is None or _lookup_slots[:2] != (loop, limit):
+        _lookup_slots = (loop, limit, asyncio.Semaphore(limit))
+    sem = _lookup_slots[2]
+
+    if not sem.locked():
+        await sem.acquire()  # a free slot: returns without suspending
+    else:
+        try:
+            async with asyncio.timeout(LOOKUP_SLOT_WAIT):
+                await sem.acquire()
+        except TimeoutError:
+            raise _NoSlot() from None
+    try:
+        return await _query_db(req, digest)
+    finally:
+        sem.release()
+
+
+async def _query_db(req, digest):
+    # Only on a miss do we need a database connection at all; on the hit path
+    # the request never opens one.
+    db = await get_db(req.app["config"]["db"]["uri"], req)
+    return await db.user_list(digest, exact=True)
