@@ -1,0 +1,50 @@
+# Example NetworkPolicy for llmproxy.
+#
+# The metrics port is unauthenticated unless [metrics] token is set, and its
+# `user` labels name every API key's owner and who is connected right now.
+# A ClusterIP Service alone keeps it away from the Ingress, not from other
+# pods: without a policy every workload in the cluster can scrape it. This
+# policy allows only:
+#   - the metrics port (9090) from the monitoring namespace (Prometheus);
+#   - the API port (8080) from the ingress controller's namespace.
+# Everything else that reaches the llmproxy pods is dropped.
+#
+#   kubectl apply -f k8s/networkpolicy.yaml
+#
+# Requires a CNI that enforces NetworkPolicy (Calico, Cilium, ...); on one
+# that does not, it is silently ignored. Adjust before applying:
+#   - the namespace names below (`kubernetes.io/metadata.name` is set on
+#     every namespace by Kubernetes >= 1.22);
+#   - add a rule for any in-cluster client that calls the API directly
+#     instead of through the Ingress.
+# kubelet liveness/readiness probes come from the node and are allowed by
+# the common CNIs regardless of this policy.
+
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: llm-billing-proxy
+  namespace: default  # ← change to the namespace where llmproxy runs
+spec:
+  podSelector:
+    matchLabels:
+      app: llm-billing-proxy  # ← must match your Deployment/Pod labels
+  policyTypes:
+    - Ingress
+  ingress:
+    # Prometheus scrapes the metrics listener ([metrics] port).
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: monitoring  # ← Prometheus namespace
+      ports:
+        - protocol: TCP
+          port: 9090
+    # The ingress controller forwards client traffic to the API port.
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: ingress-nginx  # ← ingress controller namespace
+      ports:
+        - protocol: TCP
+          port: 8080

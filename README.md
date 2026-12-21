@@ -558,9 +558,10 @@ path = "/metrics"     # path under which metrics are served
 **Keep the metrics inside the cluster.** The `user` labels name every API
 key's owner and show who is using which model right now. Expose the metrics
 port only on an internal Service, never through the Ingress or a public
-LoadBalancer, and if you can, restrict it with a NetworkPolicy to the
-monitoring namespace. A `token` (or the `LLMPROXY_METRICS_TOKEN` env var)
-adds a second check. The endpoint never sends CORS headers, and a scrape
+LoadBalancer. An internal Service port is still reachable from every pod in
+the cluster, so also restrict it with a NetworkPolicy to the monitoring
+namespace ([k8s/networkpolicy.yaml](k8s/networkpolicy.yaml)) and set a
+`token` (or the `LLMPROXY_METRICS_TOKEN` env var) as a second check. The endpoint never sends CORS headers, and a scrape
 without the right token gets `404`.
 
 ### Available metrics
@@ -593,10 +594,18 @@ If you run Prometheus Operator (kube-prometheus-stack), the full path
 from deploy to Grafana is:
 
 1. **Deploy** llmproxy and add a `metrics` port (9090, the default
-   `[metrics] port`) to the Service. Do not route that port from the
-   Ingress. With a `token`, store it in a Secret, pass it to the proxy
-   as `LLMPROXY_METRICS_TOKEN`, and reference the same Secret in the
-   ServiceMonitor's `authorization` (see the manifests).
+   `[metrics] port`) to the Service ([k8s/service.yaml](k8s/service.yaml)).
+   Do not route that port from the Ingress. Create the metrics token
+   Secret ([k8s/metrics-secret.yaml](k8s/metrics-secret.yaml)) and pass it
+   to the proxy as `LLMPROXY_METRICS_TOKEN`; the example ServiceMonitor and
+   PodMonitor send it as a bearer token. Apply the NetworkPolicy
+   ([k8s/networkpolicy.yaml](k8s/networkpolicy.yaml), adjust the namespace
+   names) so that only Prometheus reaches the metrics port and only the
+   ingress controller reaches the API port:
+
+   ```sh
+   kubectl apply -f k8s/metrics-secret.yaml -f k8s/networkpolicy.yaml
+   ```
 
 2. **Create a ServiceMonitor** so Prometheus Operator automatically
    starts scraping:

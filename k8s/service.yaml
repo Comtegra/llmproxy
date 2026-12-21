@@ -20,7 +20,9 @@ spec:
       targetPort: 8080
     # Metrics on their own listener ([metrics] port, default 9090). The
     # Ingress must route only the `http` port, never this one: the metrics
-    # name every API key's owner.
+    # name every API key's owner. A ClusterIP port is still reachable from
+    # every pod in the cluster: restrict it with networkpolicy.yaml and
+    # require the token (metrics-secret.yaml).
     - name: metrics
       port: 9090
       targetPort: 9090

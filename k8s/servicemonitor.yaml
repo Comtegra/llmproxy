@@ -4,6 +4,7 @@
 # configures scrape jobs from them.  Apply this manifest in the namespace
 # where llmproxy runs:
 #
+#   kubectl apply -f k8s/metrics-secret.yaml   # the scrape token
 #   kubectl apply -f k8s/servicemonitor.yaml
 #
 # Prerequisites:
@@ -12,6 +13,8 @@
 #   - The Prometheus instance must select this ServiceMonitor via its
 #     serviceMonitorSelector (see below — adjust the label to match
 #     your Prometheus Operator setup).
+#   - The llmproxy-metrics Secret (metrics-secret.yaml) in the same
+#     namespace, passed to the proxy as LLMPROXY_METRICS_TOKEN.
 #
 # How it works:
 #   1. Prometheus Operator sees the new ServiceMonitor CRD
@@ -57,12 +60,14 @@ spec:
       # If it uses a numeric port, replace with:
       #   targetPort: 9090
       path: /metrics
-      # With [metrics] token (LLMPROXY_METRICS_TOKEN), send it from the
-      # same Secret the proxy reads:
-      #authorization:
-      #  type: Bearer
-      #  credentials:
-      #    name: llmproxy-metrics
-      #    key: token
+      # The bearer token from the Secret the proxy reads as
+      # LLMPROXY_METRICS_TOKEN (k8s/metrics-secret.yaml). Without a token
+      # anything that can reach the port can read the metrics; remove this
+      # block only if the proxy runs without [metrics] token.
+      authorization:
+        type: Bearer
+        credentials:
+          name: llmproxy-metrics
+          key: token
       interval: 15s
       scrapeTimeout: 10s
