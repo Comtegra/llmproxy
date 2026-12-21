@@ -7,7 +7,7 @@ import aiohttp.web
 
 from . import (
     auth, billing, budget, decision_adapters, decision_openai, errors,
-    metrics, provenance, proxy, streaming,
+    metrics, provenance, proxy, streaming, urlguard,
 )
 
 
@@ -59,7 +59,8 @@ async def _chat(f_req):
 
     user = await auth.require_auth(f_req)
     async with proxy.request(f_req, user=user, backend_type="chat",
-            body_transform=force_include_usage) as (b_res, b_name, b_cfg):
+            body_transform=urlguard.media_transform(f_req,
+                force_include_usage)) as (b_res, b_name, b_cfg):
         app.logger.debug("Backend request completed")
 
         await proxy.check_response(app, b_name, b_res,

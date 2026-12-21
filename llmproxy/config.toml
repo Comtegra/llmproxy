@@ -111,9 +111,11 @@ http_origin = "*"
 #vision_engine = false
 
 # URLs a client names that a backend then fetches (/v1/web url and crawl
-# webhook) must be http(s) to a public host: IP literals outside public
-# unicast space and internal names (localhost, names without a dot, *.local,
-# *.internal, *.svc, ...) get 400. The proxy does not resolve DNS: names that
+# webhook; image_url, audio_url, video_url and similar media URLs on
+# /v1/chat/completions, /v1/messages and /v1/responses) must be http(s) to a
+# public host: IP literals outside public unicast space and internal names
+# (localhost, names without a dot, *.local, *.internal, *.svc, ...) get 400.
+# data: media URLs are allowed. The proxy does not resolve DNS: names that
 # resolve to internal addresses and redirects are for the backends' egress
 # policy. Not reloaded on SIGHUP.
 #[security]

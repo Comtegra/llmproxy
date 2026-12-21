@@ -44,6 +44,18 @@ Each backend must define `type`, which decides the endpoints it is served on:
 | `web` | `/v1/web/scrape`, `/v1/web/search`, `/v1/web/map`, `/v1/web/crawl` (see [Web search and scraping](#web-search-and-scraping-v1web)) |
 | `speech` | `/v1/audio/speech` (see [Text to speech](#text-to-speech-v1audiospeech)) |
 
+A multimodal chat backend downloads the media URLs a request names. On
+`/v1/chat/completions`, `/v1/messages` and `/v1/responses` the proxy refuses
+with `400` (`param` names the field) an `image_url`, `audio_url`,
+`video_url`, `file_url` or `server_url` (as a string or as `{"url": ...}`)
+and an Anthropic `{"type": "url", "url": ...}` source anywhere in
+`messages`, `input`, `tools` or `mcp_servers` unless it is a `data:` URL or
+an `http(s)` URL to a public host, by the same rules as the
+[web endpoints](#web-search-and-scraping-v1web). Names that resolve to
+internal addresses and redirects are for the backends' egress policy (for
+vLLM also `--allowed-media-domains`). `[security] block_internal_urls =
+false` turns the check off.
+
 ### Rate limits and the backend pool
 
 `[rate_limit]` (global, per API key) and `[backends.<name>.rate_limit]`

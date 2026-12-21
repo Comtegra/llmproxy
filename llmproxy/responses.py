@@ -18,7 +18,9 @@ import json
 import aiohttp
 import aiohttp.web
 
-from . import auth, billing, budget, metrics, provenance, proxy, streaming
+from . import (
+    auth, billing, budget, metrics, provenance, proxy, streaming, urlguard,
+)
 
 
 # Terminal Responses events carrying final usage. `response.incomplete`
@@ -131,7 +133,8 @@ async def responses(f_req):
     user = await auth.require_auth(f_req)
 
     try:
-        async with proxy.request(f_req, force_stateless, user=user,
+        async with proxy.request(f_req,
+                urlguard.media_transform(f_req, force_stateless), user=user,
                 backend_type="chat") as (b_res, b_name, b_cfg):
             app.logger.debug("Backend request completed")
 
