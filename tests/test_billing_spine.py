@@ -153,6 +153,19 @@ class TestChatStreamUsage(unittest.TestCase):
         self.assertEqual(acc.usage(),
             {"prompt_tokens": 3, "completion_tokens": 5})
 
+    def test_usage_read_from_crlf_stream(self):
+        # A backend framing events with CRLF: [DONE] must not become the
+        # "last" chunk.
+        acc = _ChatStreamUsage()
+        for c in [
+            b'data: {"choices":[],"usage":'
+            b'{"prompt_tokens":3,"completion_tokens":5}}\r\n\r\n',
+            b"data: [DONE]\r\n\r\n",
+        ]:
+            acc(c)
+        self.assertEqual(acc.usage(),
+            {"prompt_tokens": 3, "completion_tokens": 5})
+
     def test_unparsable_usage_chunk_is_not_logged(self):
         # The last chunk can carry the model's answer: log its size only.
         acc = _ChatStreamUsage()
