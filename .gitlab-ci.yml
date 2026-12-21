@@ -7,7 +7,8 @@ test-job:
   image: alpine:3.23
   dependencies: []
   script:
-    - apk add py3-aiohttp py3-aiosqlite py3-prometheus-client py3-yarl
+    - apk add py3-aiohttp py3-aiosqlite py3-mongo py3-pip py3-prometheus-client py3-yarl
+    - pip install --break-system-packages motor==3.5.0
     - python3 -m unittest
 
 image-job:
@@ -21,5 +22,9 @@ image-job:
       --dockerfile "${CI_PROJECT_DIR}/Dockerfile"
       --destination "${CI_REGISTRY_IMAGE}:${CI_COMMIT_TAG}"
       --build-arg "LLMPROXY_VERSION=${CI_COMMIT_TAG}"
+  # Only a version tag that is protected (Settings > Repository > Protected
+  # tags: `[0-9]*`, Maintainers only) builds a production image: any other
+  # tag on any commit used to build and push ${CI_REGISTRY_IMAGE}:<tag>
+  # (cgc/cgc#615 LP-09).
   rules:
-    - if: $CI_COMMIT_TAG
+    - if: $CI_COMMIT_TAG =~ /^[0-9]+\.[0-9]+\.[0-9]+$/ && $CI_COMMIT_REF_PROTECTED == "true"
