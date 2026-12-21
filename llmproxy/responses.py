@@ -13,7 +13,6 @@ rejected fail-loud with a 400 rather than silently dropped (a stateful client
 would otherwise get a context-less answer and only notice on the 2nd turn).
 """
 
-import decimal
 import json
 
 import aiohttp
@@ -149,7 +148,7 @@ async def responses(f_req):
                 usage = usage_acc.usage()
             else:
                 body = await proxy.read_body(f_req, b_name, b_res)
-                data = json.loads(body, parse_float=decimal.Decimal)
+                data = proxy.parse_reply(body)
                 f_hdrs = {"Content-Type":
                     b_res.headers.get("Content-Type",
                         "application/octet-stream")}

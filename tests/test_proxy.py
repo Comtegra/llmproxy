@@ -1,5 +1,6 @@
 import asyncio
 import contextlib
+import decimal
 import gc
 import hashlib
 import importlib
@@ -19,7 +20,7 @@ import aiohttp
 import aiohttp.test_utils
 import prometheus_client
 
-from llmproxy import auth, config, ratelimit
+from llmproxy import auth, config, provenance, proxy, ratelimit
 from llmproxy import app as app_module
 from llmproxy.app import create_app, reload_config
 from llmproxy.db import get_db
@@ -1776,6 +1777,102 @@ class TestResponseBodyCap(LLMProxyAppTestCase):
         for bad in (0, -1, "1", 1.5):
             with self.subTest(bad=bad), self.assertRaises(config.ConfigError):
                 config.validate({"max_response_body": bad})
+
+    async def test_embeddings_reply_is_not_parsed_whole(self):
+        # Run-3 #8: an embeddings reply is forwarded as-is; only its trailing
+        # usage is decoded, the vectors are never turned into objects.
+        with mock.patch.object(proxy, "parse_reply",
+                side_effect=AssertionError("parsed whole")):
+            async with self.client.post("/v1/embeddings", headers=self.AUTH,
+                    json={"model": "myembedding", "input": "x"}) as res:
+                self.assertEqual(res.status, 200)
+                data = await res.json()
+        self.assertEqual(data["data"][0]["embedding"], [0.1, 0.2, 0.3])
+        self.assertListEqual(await self.get_events(), [
+            {"product": "myembedding/none/embedding", "quantity": 7},
+        ])
+
+    async def test_generative_replies_parsed_without_decimals(self):
+        # Run-3 #6, #25: chat and responses replies go through parse_reply
+        # (floats, not Decimals) and are still marked and billed.
+        for path, body in (
+                ("/v1/chat/completions", {"model": "mymodel",
+                    "messages": [{"role": "user", "content": "hi"}]}),
+                ("/v1/responses", {"model": "mymodel", "input": "hi"})):
+            with self.subTest(path=path), mock.patch.object(proxy,
+                    "parse_reply", wraps=proxy.parse_reply) as parse:
+                async with self.client.post(path, headers=self.AUTH,
+                        json=body) as res:
+                    self.assertEqual(res.status, 200)
+                    data = await res.json()
+                self.assertEqual(parse.call_count, 1)
+                self.assertIn(provenance.FIELD, data)
+        self.assertEqual(len(await self.get_events(expect=4)), 4)
+
+
+class TestReplyParsing(unittest.TestCase):
+    """Run-3 #6, #8, #25: non-streaming replies parsed cheaply."""
+
+    def test_numbers_are_floats(self):
+        data = proxy.parse_reply(
+            b'{"lp":[-0.1,1e-5,-1.5E+3],"usage":{"prompt_tokens":3}}')
+        self.assertEqual([type(v) for v in data["lp"]], [float] * 3)
+        self.assertIs(type(data["usage"]["prompt_tokens"]), int)
+
+    def test_out_of_range_number_still_forwards_unmarked_body(self):
+        # Kept exact (Decimal) so provenance.mark still falls back to the
+        # upstream bytes instead of emitting a bare Infinity.
+        body = b'{"x": 1e400, "y": -Infinity, "usage": {}}'
+        data = proxy.parse_reply(body)
+        self.assertIsInstance(data["x"], decimal.Decimal)
+        self.assertEqual(data["y"], float("-inf"))
+        out, _ = provenance.mark({}, body, data, "m", "r")
+        self.assertIs(out, body)
+
+    def test_marked_body_unchanged_by_float_parsing(self):
+        # Same bytes as the Decimal parse produced before.
+        body = (b'{"lp":[0.1,-2.5e-7,0.30000000000000004,1.0,'
+            b'123456789.123456789],"usage":{"prompt_tokens":1}}')
+        old = json.loads(body, parse_float=decimal.Decimal)
+        new = proxy.parse_reply(body)
+        fields = {"request_id": "r", "timestamp": "t"}
+        with mock.patch.object(provenance, "build", return_value=fields):
+            self.assertEqual(provenance.mark({}, body, new, "m", "r"),
+                provenance.mark({}, body, old, "m", "r"))
+
+    def test_trailing_usage_read_from_the_tail(self):
+        cases = [
+            b'{"data":[{"embedding":[0.1]}],"usage":{"prompt_tokens":7}}',
+            b'{"data": [], "usage" : {"prompt_tokens": 7} }\n',
+            b'{\n  "usage":\n  {"prompt_tokens": 7}\n}',
+        ]
+        for body in cases:
+            with self.subTest(body=body):
+                with mock.patch.object(proxy, "parse_reply",
+                        side_effect=AssertionError):
+                    usage = proxy.reply_usage(body)
+                self.assertEqual(usage, {"prompt_tokens": 7})
+                self.assertEqual(usage, json.loads(body)["usage"])
+
+    def test_other_layouts_fall_back_to_a_full_parse(self):
+        cases = [
+            # usage not last
+            b'{"usage":{"prompt_tokens":7},"data":[]}',
+            # a nested usage at the end
+            b'{"usage":{"prompt_tokens":7},"x":{"usage":{"prompt_tokens":9}}}',
+            b'{"usage":{"prompt_tokens":7},"x":[{"usage":{}}]}',
+            # a usage value that is not an object
+            b'{"usage":{"prompt_tokens":7},"x":{"y":1,"usage":5}}',
+            # "usage" escaped inside a string is never taken for a key
+            b'{"usage":{"prompt_tokens":7},"m":"\\",\\"usage\\":{}}"}',
+            b'{"usage":{"prompt_tokens":7},"m":"{\\"usage\\":{}}"}',
+        ]
+        for body in cases:
+            with self.subTest(body=body):
+                self.assertEqual(proxy.reply_usage(body),
+                    {"prompt_tokens": 7})
+        with self.assertRaises(KeyError):
+            proxy.reply_usage(b'{"data":[]}')
 
 
 class TestCacheSalt(LLMProxyAppTestCase):

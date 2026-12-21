@@ -75,7 +75,7 @@ async def _chat(f_req):
             usage = usage_acc.usage()
         else:
             body = await proxy.read_body(f_req, b_name, b_res)
-            data = json.loads(body, parse_float=decimal.Decimal)
+            data = proxy.parse_reply(body)
             f_hdrs = {"Content-Type":
                 b_res.headers.get("Content-Type", "application/octet-stream")}
             body, p_hdrs = budget.mark(f_req, body, data, b_name)
