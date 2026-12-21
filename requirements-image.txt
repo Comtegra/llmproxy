@@ -1,0 +1,9 @@
+# Python packages the container image installs from PyPI (everything else comes
+# from Alpine packages). Installed with --require-hashes --no-deps, so a file
+# added to an existing release on PyPI cannot slip into the image.
+#
+# motor is not packaged by Alpine. Its only runtime dependency, pymongo
+# (>=4.5,<5 for motor 3.5.0), comes from Alpine's py3-mongo (4.6.0 in 3.23).
+# To bump: pip download motor==X --no-deps --only-binary :all: and sha256sum.
+motor==3.5.0 \
+    --hash=sha256:e8f1d7a3370e8dd30eb4c68aaaee46dc608fbac70a757e58f3e828124f5e7693

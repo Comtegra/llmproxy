@@ -1,9 +1,11 @@
-# Only scripts/, MANIFEST.in, pyproject.toml and llmproxy/ are copied into the
-# image; keep everything else (local configs with backend tokens, git
-# history, databases) out of the build context.
+# Only scripts/, MANIFEST.in, pyproject.toml, llmproxy/ and
+# requirements-image.txt are copied into the image; keep everything else
+# (local configs with backend tokens, git history, databases) out of the
+# build context.
 *
 !scripts/
 !MANIFEST.in
 !pyproject.toml
 !llmproxy/
+!requirements-image.txt
 **/__pycache__
