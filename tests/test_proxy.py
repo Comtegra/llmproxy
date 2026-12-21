@@ -54,7 +54,7 @@ class LLMProxyAppTestCase(aiohttp.test_utils.AioHTTPTestCase):
 
     @contextlib.asynccontextmanager
     async def metrics_get(self, **kwargs):
-        """GET the metrics endpoint on its own listener (never the API)."""
+        """GET the metrics endpoint on its own listener ([metrics] port)."""
         async with aiohttp.ClientSession() as s:
             async with s.get("http://127.0.0.1:%d/metrics" % self.metrics_port,
                     **kwargs) as res:
@@ -1760,7 +1760,7 @@ class TestMetricsExposure(LLMProxyAppTestCase):
 
 
 class TestMetricsSeparateListener(LLMProxyAppTestCase):
-    """The API listener never serves the metrics (LP-02)."""
+    """With [metrics] port the API listener does not serve the metrics."""
 
     async def test_metrics_only_on_separate_port(self):
         async with self.client.get("/metrics") as res:
@@ -1778,9 +1778,9 @@ class TestMetricsSeparateListener(LLMProxyAppTestCase):
             self.assertEqual(res.status, 200)
 
 
-class TestMetricsListenerDefaults(unittest.IsolatedAsyncioTestCase):
-    """Without [metrics] host/port the listener still exists, on 0.0.0.0:9090,
-    and a custom path does not bring the metrics back onto the API port."""
+class TestMetricsDefaultPlacement(unittest.IsolatedAsyncioTestCase):
+    """Without [metrics] port the endpoint is on the API port (the deployment
+    keeps it off the public ingress) and there is no separate listener."""
 
     async def asyncSetUp(self):
         self.db_fd, self.db_path = tempfile.mkstemp()
@@ -1789,25 +1789,56 @@ class TestMetricsListenerDefaults(unittest.IsolatedAsyncioTestCase):
         os.close(self.db_fd)
         os.unlink(self.db_path)
 
-    async def _listener(self, metrics_cfg):
+    async def _app(self, metrics_cfg):
         app = await create_app({"timeout_connect": 1, "timeout_read": 1,
             "db": {"uri": "sqlite://%s" % self.db_path},
             "backends": {}, "metrics": metrics_cfg})
         await app["client"].close()
         await app["ws_client"].close()
-        self.assertNotIn("/m", {r.canonical for r in app.router.resources()})
-        self.assertNotIn("/metrics",
-            {r.canonical for r in app.router.resources()})
-        return [c for c in app.cleanup_ctx if getattr(c, "func", None)
+        listeners = [c for c in app.cleanup_ctx if getattr(c, "func", None)
             is app_module.metrics_listener_ctx]
+        return {r.canonical for r in app.router.resources()}, listeners
 
-    async def test_default_listener(self):
-        (ctx,) = await self._listener({"path": "/m"})
+    async def test_default_on_api_port(self):
+        paths, listeners = await self._app({"path": "/m"})
+        self.assertIn("/m", paths)
+        self.assertEqual(listeners, [])
+
+    async def test_port_moves_it_off_the_api_port(self):
+        paths, (ctx,) = await self._app({"port": 9091, "path": "/m"})
+        self.assertNotIn("/m", paths)
         self.assertEqual(ctx.keywords,
-            {"host": "0.0.0.0", "port": 9090, "path": "/m"})
+            {"host": "0.0.0.0", "port": 9091, "path": "/m"})
 
-    async def test_disabled_means_no_listener(self):
-        self.assertEqual(await self._listener({"enabled": False}), [])
+    async def test_disabled_means_no_endpoint(self):
+        paths, listeners = await self._app({"enabled": False})
+        self.assertNotIn("/metrics", paths)
+        self.assertEqual(listeners, [])
+
+
+class TestMetricsOnApiPort(LLMProxyAppTestCase):
+    """The default placement: no CORS, token honoured, not behind the DB gate."""
+
+    TOKEN = "scrape-secret"
+
+    async def test_served_without_cors_and_with_token(self):
+        app = await create_app({"timeout_connect": 1, "timeout_read": 1,
+            "http_origin": "*", "db": {"uri": "sqlite://%s" % self.db_path},
+            "backends": {}, "metrics": {"token": self.TOKEN}})
+        async with aiohttp.test_utils.TestClient(
+                aiohttp.test_utils.TestServer(app)) as client:
+            async with client.get("/metrics") as res:
+                self.assertEqual(res.status, 404)
+            async with client.get("/metrics", headers={
+                    "Authorization": "Bearer %s" % self.TOKEN,
+                    "Origin": "https://evil.example"}) as res:
+                self.assertEqual(res.status, 200)
+                self.assertIn("llmproxy_", await res.text())
+                self.assertNotIn("Access-Control-Allow-Origin", res.headers)
+            app["db_state"].healthy = False
+            async with client.get("/metrics", headers={
+                    "Authorization": "Bearer %s" % self.TOKEN}) as res:
+                self.assertEqual(res.status, 200)
 
 
 class TestServerHeader(LLMProxyAppTestCase):
@@ -1835,7 +1866,8 @@ class TestMetricsConfig(unittest.TestCase):
                 config.validate({"metrics": bad})
         config.validate({"metrics": {"token": "t", "host": "::", "port": 9090,
             "path": "/m", "enabled": True}})
-        config.validate({"metrics": {"host": "10.0.0.1"}})
+        with self.assertRaises(config.ConfigError):
+            config.validate({"metrics": {"host": "10.0.0.1"}})
 
     def test_token_from_env(self):
         with tempfile.NamedTemporaryFile("w", suffix=".toml") as f:

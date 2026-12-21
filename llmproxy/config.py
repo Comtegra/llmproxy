@@ -257,6 +257,8 @@ def _validate_metrics(m):
     if "port" in m and (type(m["port"]) is not int
             or not 0 < m["port"] < 65536):
         raise ConfigError("metrics.port must be a port number")
+    if "host" in m and "port" not in m:
+        raise ConfigError("metrics.host requires metrics.port")
 
 
 def _validate_vision_models(models, backends):

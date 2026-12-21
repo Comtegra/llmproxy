@@ -356,10 +356,10 @@ async def metrics_handler(req):
     """Expose metrics in the Prometheus exposition format.
 
     The series name the proxy's customers and what they use right now, so
-    they must not be public (LP-02): this handler is only ever mounted on the
-    separate metrics listener (``[metrics] host``/``port``, never the API
-    port), which sends no CORS headers. With ``[metrics] token`` a scrape
-    without that token gets a plain 404, as if the endpoint did not exist."""
+    they must not be public (LP-02): keep the path off the public ingress, or
+    serve it only on a separate listener (``[metrics] port``). It never sends
+    CORS headers. With ``[metrics] token`` a scrape without that token gets a
+    plain 404, as if the endpoint did not exist."""
     if not _authorized(req):
         raise aiohttp.web.HTTPNotFound()
     data = prometheus_client.generate_latest(_REGISTRY)

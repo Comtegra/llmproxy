@@ -41,8 +41,8 @@ RETRY_AFTER = 5
 READYZ_PATH = "/readyz"
 LIVEZ_PATH = "/livez"
 
-# Only the API is gated; the probes must stay reachable while the database
-# is down so the kubelet can see the pod's state.
+# Only the API is gated; probes and metrics must stay reachable while the
+# database is down so the kubelet and Prometheus can see the pod's state.
 GATED_PREFIX = "/v1/"
 
 DB_UP = prometheus_client.Gauge(

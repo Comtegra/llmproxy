@@ -535,11 +535,10 @@ segment — monitor `llmproxy_audio_seconds_total` and the billing stream.
 
 ## Monitoring (Prometheus metrics)
 
-The proxy exposes Prometheus-compatible metrics at `/metrics` on a separate
-listener, port 9090 by default; the API port never serves them.
-Prometheus can scrape them to monitor request volume, error rates, backend
-latency and token usage, and alert when traffic spikes or error rates
-increase.
+The proxy exposes Prometheus-compatible metrics at `/metrics` by default.
+This endpoint can be scraped by Prometheus to monitor request volume,
+error rates, backend latency, and token usage — enabling alerts when
+traffic spikes or error rates increase.
 
 ### Configuration
 
@@ -548,20 +547,22 @@ Metrics are controlled by the `[metrics]` section in
 
 ```toml
 [metrics]
-enabled = true        # set to false to disable the metrics listener
+enabled = true        # set to false to disable the /metrics endpoint
 path = "/metrics"     # path under which metrics are served
-#host = "0.0.0.0"     # bind address of the metrics listener
-#port = 9090          # port of the metrics listener (never the API port)
+#port = 9090          # serve metrics on a separate listener, not the API port
+#host = "0.0.0.0"     # bind address of that listener (requires port)
 #token = "..."        # bearer token the scraper must send; else 404
 ```
 
-**Keep the metrics inside the cluster.** The `user` labels name every API
-key's owner and show who is using which model right now. Expose the metrics
-port only on an internal Service, never through the Ingress or a public
-LoadBalancer, and if you can, restrict it with a NetworkPolicy to the
-monitoring namespace. A `token` (or the `LLMPROXY_METRICS_TOKEN` env var)
-adds a second check. The endpoint never sends CORS headers, and a scrape
-without the right token gets `404`.
+**Do not expose the metrics to API clients.** The `user` labels name every
+API key's owner and show who is using which model right now. Without `port`
+the endpoint shares the API listener, so anyone who can reach the API can
+read it unless the ingress blocks the path: deny `/metrics` (and everything
+under it) for the public host on the ingress, and check it from outside.
+Alternatively set `port` (and keep that port out of the public
+Service/Ingress); a `token` (or the `LLMPROXY_METRICS_TOKEN` env var) adds a
+second check. The endpoint never sends CORS headers. A scrape without the
+right token gets `404`.
 
 ### Available metrics
 
@@ -592,11 +593,11 @@ without the right token gets `404`.
 If you run Prometheus Operator (kube-prometheus-stack), the full path
 from deploy to Grafana is:
 
-1. **Deploy** llmproxy and add a `metrics` port (9090, the default
-   `[metrics] port`) to the Service. Do not route that port from the
-   Ingress. With a `token`, store it in a Secret, pass it to the proxy
-   as `LLMPROXY_METRICS_TOKEN`, and reference the same Secret in the
-   ServiceMonitor's `authorization` (see the manifests).
+1. **Deploy** llmproxy and block `/metrics` on the public Ingress (or set
+   `[metrics] port = 9090` and add a `metrics` port to the Service, not
+   routed from the Ingress). With a `token`, store it in a Secret, pass it
+   to the proxy as `LLMPROXY_METRICS_TOKEN`, and reference the same Secret
+   in the ServiceMonitor's `authorization` (see the manifests).
 
 2. **Create a ServiceMonitor** so Prometheus Operator automatically
    starts scraping:

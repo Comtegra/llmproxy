@@ -98,18 +98,20 @@ http_origin = "*"
 [metrics]
 
 # Prometheus metrics endpoint.
-# Set enabled = false to disable the metrics listener entirely.
+# Set enabled = false to disable the metrics endpoint entirely.
 enabled = true
 
 # Path under which the metrics endpoint is served.
 path = "/metrics"
 
 # The metrics name every API key's owner and what they use right now, so
-# they are never served on the API port: only on this separate listener,
-# which must stay inside the cluster (keep it out of the public Service and
-# Ingress; a NetworkPolicy limiting it to the monitoring namespace helps).
-#host = "0.0.0.0"
+# they must not be reachable by API clients. By default they are served on
+# the API port: keep the path off the public ingress (deny /metrics there).
+#
+# Or serve them only on a separate listener (never on the API port) that
+# the public ingress does not route to. host defaults to 0.0.0.0.
 #port = 9090
+#host = "0.0.0.0"
 #
 # Optionally require a bearer token from the scraper as well (scrapes
 # without it get 404). Prefer the LLMPROXY_METRICS_TOKEN env var.
