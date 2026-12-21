@@ -492,6 +492,10 @@ The voice routes need no API key and are forwarded to the backend:
 
 `preview_url` is rewritten to the proxy's route. Samples are synthesized once
 and cached by the backend, so the open routes cost no GPU time per call.
+`format` must be `wav`, `flac` or `ogg` and `lang` a language code (`en`,
+`pt-BR`), otherwise the answer is `400`. At most `voices_max_in_flight`
+(top-level, default 16, `0` = no limit) voice requests are in flight at
+once, from all clients together; further ones get `503` with `Retry-After`.
 
 ```toml
 [backends.supertonic]

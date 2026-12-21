@@ -124,6 +124,42 @@ class TestSpeech(LLMProxyAppTestCase):
         self.assertListEqual(await self.get_events(), [])
 
 
+    async def test_preview_lang_and_format_are_checked(self):
+        front = "/v1/audio/voices/abc123/preview"
+        for query, param in (("format=mp3", "format"), ("format=", "format"),
+                ("lang=" + "x" * 100, "lang"), ("lang=en/../x", "lang"),
+                ("lang=", "lang")):
+            with self.subTest(query=query):
+                async with self.client.get(front + "?" + query) as res:
+                    self.assertEqual(res.status, 400)
+                    data = await res.json()
+                self.assertEqual(data["error"]["param"], param)
+        self.assertEqual(self.calls(), [])
+        async with self.client.get(front + "?lang=pt-BR&format=wav") as res:
+            self.assertEqual(res.status, 200)
+
+    async def test_voice_requests_in_flight_are_bounded(self):
+        # The routes are open: a global cap bounds the backend calls (and
+        # the up to 8 MiB each buffers) all clients can have in flight.
+        self.app["voices_in_flight"] = 16
+        async with self.client.get("/v1/audio/voices") as res:
+            self.assertEqual(res.status, 503)
+            self.assertEqual(res.headers["Retry-After"], "1")
+        self.assertEqual(self.calls(), [])
+        self.app["voices_in_flight"] = 0
+        self.app["config"]["voices_max_in_flight"] = 1
+        for path in ("/v1/audio/voices", "/v1/audio/voices/nope"):
+            async with self.client.get(path) as res:
+                self.assertIn(res.status, (200, 404))
+        self.assertEqual(self.app["voices_in_flight"], 0)
+        self.app["voices_in_flight"] = 1
+        async with self.client.get("/v1/audio/voices") as res:
+            self.assertEqual(res.status, 503)
+        self.app["config"]["voices_max_in_flight"] = 0
+        async with self.client.get("/v1/audio/voices") as res:
+            self.assertEqual(res.status, 200)
+
+
 class TestSpeechWithoutBackend(LLMProxyAppTestCase):
     async def test_voices_404_without_a_speech_backend(self):
         async with self.client.get("/v1/audio/voices") as res:
@@ -138,3 +174,11 @@ class TestSpeechConfig(LLMProxyAppTestCase):
             del meta[missing]
             with self.assertRaises(config.ConfigError):
                 config.validate({"backends": {"tts": meta}})
+
+    def test_voices_max_in_flight(self):
+        for value in (0, 16):
+            config.validate({"voices_max_in_flight": value})
+        for value in (-1, 1.5, True, "16"):
+            with self.subTest(value=value), \
+                    self.assertRaises(config.ConfigError):
+                config.validate({"voices_max_in_flight": value})

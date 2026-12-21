@@ -30,6 +30,10 @@ timeout_read = 60  # response timeout (global default sock_read; override per-ba
 # ... and per API key (on top of any [rate_limit] concurrency); over it: 429.
 #realtime_max_sessions_per_key = 10
 
+# Requests to the open voice routes (/v1/audio/voices...) in flight at once,
+# all clients together; over it: 503 with Retry-After. 0 = no limit.
+#voices_max_in_flight = 16
+
 # Maximum accepted request body size in bytes. Default is 2 GiB so audio and
 # PDF uploads work; lower it if this proxy only serves text endpoints.
 #client_max_size = 2147483648
