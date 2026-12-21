@@ -2,6 +2,8 @@ import asyncio
 import collections
 import contextlib
 import json
+import math
+import time
 
 import aiohttp
 import yarl
@@ -53,6 +55,20 @@ DEFAULT_MAX_POLL_RESPONSE_BYTES = 128 * 1024 ** 2
 
 # API key id -> polls in flight. Process-local like the rate-limit counters.
 _polls_in_flight = {}
+
+# Seconds before a completed result that was handed out may be fetched
+# again ([files] redelivery_interval, 0: no limit). Later polls are unbilled
+# yet each one downloads, decodes and re-encodes up to
+# max_poll_response_bytes on the single worker; the first pickup and polls
+# of unfinished jobs are not limited. Keyed by the job, which is bound to
+# its API key, so the re-downloads a key can make scale with the
+# conversions it paid for.
+DEFAULT_REDELIVERY_INTERVAL = 30
+
+# (backend, backend request id) -> monotonic time of the last delivery.
+# Process-local; the oldest entries go beyond _MAX_DELIVERED.
+_delivered = collections.OrderedDict()
+_MAX_DELIVERED = 10000
 
 # Multipart values are strings; accept the spellings clients send for a bool.
 _BOOL = {"true": True, "1": True, "false": False, "0": False}
@@ -707,7 +723,8 @@ async def conversion(f_req):
     billed the first time it is delivered; later polls return it unbilled.
     Polls do not count against the model's rpm/concurrency limits: a client
     polling every few seconds must not use up its budget for submitting. They
-    have a limit of their own instead, on polls in flight per API key.
+    have limits of their own instead: polls in flight per API key, and one
+    re-delivery of a completed result per redelivery_interval.
     """
     app = f_req.app
 
@@ -724,8 +741,43 @@ async def conversion(f_req):
                 parsed):
         raise _not_found(f_req)
 
+    _check_redelivery(f_req, b_name, parsed)
     with poll_slot(f_req, user, b_name):
         return await _poll(f_req, user, job_id, parsed, b_name, b_cfg)
+
+
+def _redelivery_interval(app):
+    return app["config"].get("files", {}).get("redelivery_interval",
+        DEFAULT_REDELIVERY_INTERVAL)
+
+
+def _check_redelivery(f_req, b_name, parsed):
+    """429 for a poll of a result delivered less than redelivery_interval
+    seconds ago, before anything is fetched."""
+    interval = _redelivery_interval(f_req.app)
+    last = _delivered.get((b_name, parsed.request_id))
+    if not interval or last is None:
+        return
+    wait = last + interval - time.monotonic()
+    if wait > 0:
+        metrics.RATE_LIMIT_REJECTIONS_TOTAL.labels(b_name,
+            "poll_redelivery").inc()
+        raise errors.json_error(f_req, aiohttp.web.HTTPTooManyRequests,
+            "This conversion result was already delivered; it can be "
+            "fetched again in %d s." % math.ceil(wait),
+            openai_type="rate_limit_exceeded",
+            anthropic_type="rate_limit_error", code="rate_limit_exceeded",
+            headers={"Retry-After": str(math.ceil(wait))})
+
+
+def _record_delivery(app, b_name, parsed):
+    if not _redelivery_interval(app):
+        return
+    key = (b_name, parsed.request_id)
+    _delivered[key] = time.monotonic()
+    _delivered.move_to_end(key)
+    while len(_delivered) > _MAX_DELIVERED:
+        _delivered.popitem(last=False)
 
 
 async def _poll(f_req, user, job_id, parsed, b_name, b_cfg):
@@ -800,6 +852,7 @@ async def _poll(f_req, user, job_id, parsed, b_name, b_cfg):
 
     result = await _completed(f_req, user, b_name, b_cfg, product, parsed,
         job, data)
+    _record_delivery(app, b_name, parsed)
     # Only the encoded result is needed from here on; the write can take a
     # while, so the decoded answer must not stay in memory for it.
     del data
