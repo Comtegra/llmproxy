@@ -558,7 +558,9 @@ path = "/metrics"     # path under which metrics are served
 API key's owner and show who is using which model right now. Without `port`
 the endpoint shares the API listener, so anyone who can reach the API can
 read it unless the ingress blocks the path: deny `/metrics` (and everything
-under it) for the public host on the ingress, and check it from outside.
+under it) for the public host on the ingress
+([k8s/ingress-metrics-block.yaml](k8s/ingress-metrics-block.yaml)), and
+check it from outside.
 Alternatively set `port` (and keep that port out of the public
 Service/Ingress); a `token` (or the `LLMPROXY_METRICS_TOKEN` env var) adds a
 second check. The endpoint never sends CORS headers. A scrape without the
@@ -593,7 +595,8 @@ right token gets `404`.
 If you run Prometheus Operator (kube-prometheus-stack), the full path
 from deploy to Grafana is:
 
-1. **Deploy** llmproxy and block `/metrics` on the public Ingress (or set
+1. **Deploy** llmproxy and block `/metrics` on the public Ingress
+   ([k8s/ingress-metrics-block.yaml](k8s/ingress-metrics-block.yaml); or set
    `[metrics] port = 9090` and add a `metrics` port to the Service, not
    routed from the Ingress). With a `token`, store it in a Secret, pass it
    to the proxy as `LLMPROXY_METRICS_TOKEN`, and reference the same Secret
