@@ -63,7 +63,8 @@ def validate(cfg):
         if key in cfg and (type(cfg[key]) is not int or cfg[key] <= 0):
             raise ConfigError("%s must be a positive integer" % key)
 
-    for key in ("auth_cache_ttl", "auth_max_concurrent_lookups"):
+    for key in ("auth_cache_ttl", "auth_max_concurrent_lookups",
+            "voices_max_in_flight"):
         if key in cfg and (type(cfg[key]) is not int or cfg[key] < 0):
             raise ConfigError("%s must be a non-negative integer" % key)
 
