@@ -53,7 +53,8 @@ def validate(cfg):
             if type(value) is not int or value <= 0:
                 raise ConfigError("%s must be a positive integer" % key)
 
-    for key in ("realtime_max_sessions", "realtime_max_sessions_per_key"):
+    for key in ("realtime_max_sessions", "realtime_max_sessions_per_key",
+            "backend_max_connections"):
         if key in cfg and (type(cfg[key]) is not int or cfg[key] <= 0):
             raise ConfigError("%s must be a positive integer" % key)
 
