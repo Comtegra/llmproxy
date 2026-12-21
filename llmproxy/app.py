@@ -184,7 +184,7 @@ def reload_config(app):
         return
 
     # Only backends, rate limits (and the file-conversion poll limits),
-    # provenance, budgets and auth cache settings are reloaded
+    # provenance, budgets and auth cache/lookup settings are reloaded
     app["config"]["backends"] = cfg.get("backends", {})
     app["config"]["rate_limit"] = cfg.get("rate_limit", {})
     app["config"]["files"] = cfg.get("files", {})
@@ -192,6 +192,8 @@ def reload_config(app):
     app["config"]["budget"] = cfg.get("budget", {})
     app["config"]["auth_cache_ttl"] = cfg.get("auth_cache_ttl",
         auth.DEFAULT_CACHE_TTL)
+    app["config"]["auth_max_concurrent_lookups"] = cfg.get(
+        "auth_max_concurrent_lookups", auth.DEFAULT_MAX_LOOKUPS)
 
     # auth_cache_ttl bounds how long a REVOKED key keeps working. Flushing here
     # makes SIGHUP the operator's instant-revocation lever, so a revocation
