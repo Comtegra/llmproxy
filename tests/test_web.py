@@ -35,7 +35,7 @@ class TestWeb(LLMProxyAppTestCase):
 
     async def test_scrape_bills_the_page_and_sends_owner_and_token(self):
         status, data = await self.post("scrape",
-            {"url": "https://a.example", "model": "myweb"})
+            {"url": "https://a.example.com", "model": "myweb"})
         self.assertEqual(status, 200)
         self.assertEqual(data["data"]["markdown"], "# page")
         method, path, body, headers = self.web_calls()[-1]
@@ -66,23 +66,23 @@ class TestWeb(LLMProxyAppTestCase):
         pages = await self.metric("llmproxy_web_pages_total")
         queries = await self.metric("llmproxy_web_queries_total")
         await self.post("search", {"query": "x"})
-        await self.post("scrape", {"url": "https://a.example"})
+        await self.post("scrape", {"url": "https://a.example.com"})
         self.assertEqual(await self.metric("llmproxy_web_pages_total") - pages, 3)
         self.assertEqual(await self.metric("llmproxy_web_queries_total") - queries, 1)
 
     async def test_map_bills_a_query(self):
-        status, _ = await self.post("map", {"url": "https://a.example"})
+        status, _ = await self.post("map", {"url": "https://a.example.com"})
         self.assertEqual(status, 200)
         self.assertListEqual(await self.get_events(), [
             {"product": "myweb/cpu/web_query", "quantity": 1}])
 
     async def test_client_cannot_choose_the_owner(self):
-        await self.post("scrape", {"url": "https://a.example"},
+        await self.post("scrape", {"url": "https://a.example.com"},
             headers={**AUTH, "X-Owner-Id": "someone-else"})
         self.assertEqual(self.web_calls()[-1][3]["X-Owner-Id"], "myuser")
 
     async def test_requires_auth_and_reaches_no_backend(self):
-        status, _ = await self.post("scrape", {"url": "https://a.example"},
+        status, _ = await self.post("scrape", {"url": "https://a.example.com"},
             headers={})
         self.assertEqual(status, 401)
         status, _ = await self.get("/v1/web/crawl/" + JOB, headers={})
@@ -97,7 +97,7 @@ class TestWeb(LLMProxyAppTestCase):
 
     async def test_backend_client_error_is_forwarded_unbilled(self):
         self.backend.app["web_control"]["status"] = 400
-        status, data = await self.post("scrape", {"url": "https://a.example"})
+        status, data = await self.post("scrape", {"url": "https://a.example.com"})
         self.assertEqual(status, 400)
         self.assertEqual(data["error"], "boom")
         self.assertListEqual(await self.get_events(), [])
@@ -109,9 +109,9 @@ class TestWeb(LLMProxyAppTestCase):
             ("scrape", {"url": "localhost:8080"}, "url"),
             ("map", {"url": "http://0x7f.1/"}, "url"),
             ("crawl", {"url": "https://api.default.svc.cluster.local"}, "url"),
-            ("crawl", {"url": "https://a.example",
+            ("crawl", {"url": "https://a.example.com",
                 "webhook": "http://10.0.0.1/hook"}, "webhook"),
-            ("crawl", {"url": "https://a.example",
+            ("crawl", {"url": "https://a.example.com",
                 "webhook": {"url": "http://[::ffff:127.0.0.1]/"}},
                 "webhook.url"),
             ("scrape", {"url": "file:///etc/passwd"}, "url"),
@@ -127,10 +127,10 @@ class TestWeb(LLMProxyAppTestCase):
         self.assertListEqual(await self.get_events(), [])
 
     async def test_public_urls_and_webhooks_pass(self):
-        status, _ = await self.post("crawl", {"url": "a.example/docs",
-            "webhook": {"url": "https://hooks.example/x"}})
+        status, _ = await self.post("crawl", {"url": "a.example.com/docs",
+            "webhook": {"url": "https://hooks.example.org/x"}})
         self.assertEqual(status, 200)
-        self.assertEqual(self.web_calls()[-1][2]["url"], "a.example/docs")
+        self.assertEqual(self.web_calls()[-1][2]["url"], "a.example.com/docs")
 
     async def test_internal_url_check_can_be_turned_off(self):
         self.app["config"]["security"] = {"block_internal_urls": False}
@@ -139,18 +139,18 @@ class TestWeb(LLMProxyAppTestCase):
 
     async def test_backend_server_error_is_502_unbilled(self):
         self.backend.app["web_control"]["status"] = 500
-        status, _ = await self.post("scrape", {"url": "https://a.example"})
+        status, _ = await self.post("scrape", {"url": "https://a.example.com"})
         self.assertEqual(status, 502)
         self.assertListEqual(await self.get_events(), [])
 
     async def test_invalid_billing_header_bills_nothing(self):
         self.backend.app["web_control"]["pages"] = "many"
-        status, _ = await self.post("scrape", {"url": "https://a.example"})
+        status, _ = await self.post("scrape", {"url": "https://a.example.com"})
         self.assertEqual(status, 200)
         self.assertListEqual(await self.get_events(), [])
 
     async def test_crawl_links_point_at_the_proxy(self):
-        status, data = await self.post("crawl", {"url": "https://a.example"})
+        status, data = await self.post("crawl", {"url": "https://a.example.com"})
         self.assertEqual(status, 200)
         self.assertEqual(data["id"], JOB)
         self.assertEqual(data["url"], "/v1/web/crawl/" + JOB)
@@ -159,7 +159,7 @@ class TestWeb(LLMProxyAppTestCase):
         self.assertListEqual(await self.get_events(), [])
 
     async def test_completed_crawl_is_billed_on_first_pickup_only(self):
-        await self.post("crawl", {"url": "https://a.example"})
+        await self.post("crawl", {"url": "https://a.example.com"})
         self.backend.app["web_jobs"][JOB]["status"] = "completed"
         status, data = await self.get("/v1/web/crawl/" + JOB + "?skip=0&foo=1")
         self.assertEqual(status, 200)
@@ -171,7 +171,7 @@ class TestWeb(LLMProxyAppTestCase):
             {"product": "myweb/cpu/web_page", "quantity": 3}])
 
     async def test_other_key_cannot_read_or_cancel_a_crawl(self):
-        await self.post("crawl", {"url": "https://a.example"})
+        await self.post("crawl", {"url": "https://a.example.com"})
         self.backend.app["web_jobs"][JOB]["status"] = "completed"
         await self.insert_key("othertoken", "otheruser")
         other = {"Authorization": "Bearer othertoken"}

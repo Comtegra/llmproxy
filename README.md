@@ -452,7 +452,11 @@ scheme but `http`/`https` (a URL without one is read as `http://`, as
 Firecrawl does), IP literals outside public unicast space (loopback, private,
 link-local, CGNAT, multicast, reserved; IPv4 also in decimal, octal and hex
 forms, IPv6 also IPv4-mapped) and internal names (`localhost`, names without
-a dot, `*.local`, `*.internal`, `*.svc`, `*.cluster.local`, ...). It does not
+a dot, `*.local`, `*.internal`, `*.svc`, `*.cluster.local`, ..., and any
+name whose last label is not a top-level domain of the public root zone, which
+covers Kubernetes short names such as `kubernetes.default` or
+`<service>.<namespace>`). The host is read after UTS 46 mapping, like URL
+parsers do, so invisible characters cannot hide an IP address. It does not
 resolve DNS, so a public name pointing at an internal address, a redirect and
 the links a crawl follows must be stopped by the Firecrawl pods' egress
 policy. `[security] block_internal_urls = false` turns the check off.
