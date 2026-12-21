@@ -24,7 +24,8 @@ DECISION_LIMITS = {"max_questions": 16, "max_branches": 64,
 # (positive integers; defaults live in files.py), vision_models and the
 # vision_engine switch (a boolean, default false).
 FILES_LIMITS = ("max_polls_in_flight", "max_poll_response_bytes")
-FILES_OPTIONS = FILES_LIMITS + ("vision_models", "vision_engine")
+FILES_OPTIONS = FILES_LIMITS + ("vision_models", "vision_engine",
+    "redelivery_interval")
 
 # [security] options: block_internal_urls (a boolean, default true) refuses
 # client URLs to internal hosts (urlguard.py).
@@ -121,6 +122,11 @@ def validate(cfg):
     for key in FILES_LIMITS:
         if key in files and (type(files[key]) is not int or files[key] <= 0):
             raise ConfigError("files.%s must be a positive integer" % key)
+    if "redelivery_interval" in files and (
+            type(files["redelivery_interval"]) is not int
+            or files["redelivery_interval"] < 0):
+        raise ConfigError("files.redelivery_interval must be a non-negative "
+            "integer")
     if "vision_engine" in files and type(files["vision_engine"]) is not bool:
         raise ConfigError("files.vision_engine must be a boolean")
     _validate_vision_models(files.get("vision_models", []),

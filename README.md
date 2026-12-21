@@ -260,10 +260,15 @@ sends them) or `failed` (`error`, not billed). `background` accepts
   the backend after the `202`: the number of jobs a key can queue is bounded
   by `rpm`. Polls have a limit of their own: each API key may
   have at most 4 polls in flight (more get `429` with `Retry-After`), and a
-  backend answer over 128 MiB is a `502`. Both are set in `[files]`
-  (`max_polls_in_flight`, `max_poll_response_bytes`) and reloaded on SIGHUP.
+  backend answer over 128 MiB is a `502`. A completed result that was
+  already handed out can be fetched again once per 30 seconds; a poll in
+  between gets `429` with `Retry-After` and does not reach the backend
+  (polls of unfinished jobs are not limited). These are set in `[files]`
+  (`max_polls_in_flight`, `max_poll_response_bytes`, `redelivery_interval`,
+  `0` turns the last off) and reloaded on SIGHUP.
   A client that stops reading a result for `timeout_read` loses the
-  connection (the result was billed; the next poll returns it unbilled).
+  connection (the result was billed; a poll after `Retry-After` returns it
+  unbilled).
 * **Upgrading:** the backend must support background conversions
   (file-processor with `background` and delivery claims). Deploy it before
   the proxy. With an older file-processor synchronous requests keep working

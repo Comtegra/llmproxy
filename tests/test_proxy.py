@@ -43,6 +43,12 @@ class LLMProxyAppTestCase(aiohttp.test_utils.AioHTTPTestCase):
             files.FORM_FIELDS | mockbackend.CONTROL_FIELDS)
         patcher.start()
         self.addCleanup(patcher.stop)
+        # Most conversion tests poll a delivered result again; the cooldown
+        # has tests of its own. Its state is process-global.
+        patcher = mock.patch.object(files, "DEFAULT_REDELIVERY_INTERVAL", 0)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        files._delivered.clear()
 
         self.backend = aiohttp.test_utils.TestServer(mockbackend.create_app())
         await self.backend.start_server()

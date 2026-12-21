@@ -316,6 +316,45 @@ class TestBackgroundConversion(ConversionTestCase):
             self.assertEqual(b_hdrs["Authorization"], "Bearer %s" % TOKEN)
             self.assertNotIn("X-Delivery-Claim", b_hdrs)
 
+    async def test_delivered_result_has_a_redelivery_cooldown(self):
+        # Re-downloading a delivered result is unbilled but costs the
+        # worker a full fetch/decode/encode: once per redelivery_interval.
+        self.app["config"]["files"] = {"redelivery_interval": 30}
+        job_id = await self.queued(_polls="1", _pages="2")
+        status, _, data = await self.poll(job_id)  # in progress: no limit
+        self.assertEqual(data["status"], "in_progress")
+        status, _, data = await self.poll(job_id)
+        self.assertEqual(data["status"], "completed")
+        polls = len(self.backend.app["marker_polls"])
+
+        status, headers, data = await self.poll(job_id)
+        self.assertEqual(status, 429)
+        self.assertEqual(data["error"]["code"], "rate_limit_exceeded")
+        self.assertIn(headers["Retry-After"], ("29", "30"))
+        self.assertEqual(len(self.backend.app["marker_polls"]), polls)
+
+        # Another job of the same key is not affected.
+        other = await self.queued(_pages="1")
+        status, _, data = await self.poll(other)
+        self.assertEqual(data["status"], "completed")
+
+        # After the interval the result is handed out again, unbilled.
+        for key in files._delivered:
+            files._delivered[key] -= 30
+        status, _, data = await self.poll(job_id)
+        self.assertEqual(status, 200)
+        self.assertEqual(data["status"], "completed")
+        self.assertEqual(len(await self.get_events()), 2)
+
+    async def test_redelivery_interval_zero_disables_the_cooldown(self):
+        self.app["config"]["files"] = {"redelivery_interval": 0}
+        job_id = await self.queued(_pages="2")
+        for _ in range(3):
+            status, _, data = await self.poll(job_id)
+            self.assertEqual(status, 200)
+            self.assertEqual(data["status"], "completed")
+        self.assertEqual(files._delivered, {})
+
     async def test_concurrent_first_pickups_bill_once(self):
         self.app["config"]["files"] = {"max_polls_in_flight": 12}
         job_id = await self.queued(_pages="4")
@@ -1067,6 +1106,18 @@ class TestFilesConfig(unittest.TestCase):
         # documented in README and config.toml.
         self.assertEqual(files.DEFAULT_MAX_POLL_RESPONSE_BYTES,
             128 * 1024 ** 2)
+
+    def test_default_redelivery_interval(self):
+        # The test base class sets it to 0; the shipped default is on.
+        self.assertEqual(files.DEFAULT_REDELIVERY_INTERVAL, 30)
+
+    def test_redelivery_interval_option(self):
+        for value in (0, 30):
+            config.validate({"files": {"redelivery_interval": value}})
+        for value in (-1, 1.5, True, "30"):
+            with self.subTest(value=value), \
+                    self.assertRaises(config.ConfigError):
+                config.validate({"files": {"redelivery_interval": value}})
 
     def test_files_options(self):
         config.validate({"files": {"max_polls_in_flight": 2,
