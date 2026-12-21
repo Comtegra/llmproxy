@@ -10,6 +10,7 @@ RUN apk upgrade --no-cache && apk add --no-cache \
 	py3-pip \
 	py3-prometheus-client \
 	py3-setuptools \
+	py3-setuptools_scm \
 	py3-yarl \
 	python3 \
 	sqlite
@@ -23,7 +24,8 @@ COPY MANIFEST.in .
 COPY pyproject.toml .
 COPY llmproxy llmproxy
 
-RUN gpep517 build-wheel --wheel-dir .dist --output-fd 3 3>&1 >&2
+ARG LLMPROXY_VERSION
+RUN if [ -n "$LLMPROXY_VERSION" ]; then export SETUPTOOLS_SCM_PRETEND_VERSION="$LLMPROXY_VERSION"; fi; gpep517 build-wheel --wheel-dir .dist --output-fd 3 3>&1 >&2
 RUN python3 -m installer .dist/llmproxy-*.whl
 
 RUN rm -rf /root/llmproxy
