@@ -21,6 +21,10 @@ from .db import DatabaseError, shutdown_all
 
 # Multipart upload routes: exempt from the JSON body cap and allowed to send
 # multipart/form-data (other routes reject multipart with 415 to avoid OOM).
+# Connections of the shared HTTP backend pool (option backend_max_connections),
+# aiohttp's own default.
+BACKEND_MAX_CONNECTIONS_DEFAULT = 100
+
 UPLOAD_PATHS = frozenset({
     "/v1/audio/transcriptions",
     "/v1/files/convert",
@@ -320,7 +324,9 @@ async def create_app(cfg):
     # One session for all HTTP backends. A DummyCookieJar: a Set-Cookie from
     # one backend response must never ride along on another client's request.
     app["client"] = aiohttp.ClientSession(timeout=timeout,
-        cookie_jar=aiohttp.DummyCookieJar())
+        cookie_jar=aiohttp.DummyCookieJar(),
+        connector=aiohttp.TCPConnector(limit=cfg.get(
+            "backend_max_connections", BACKEND_MAX_CONNECTIONS_DEFAULT)))
     # Realtime WebSockets get their own pool (LP-11): a session holds its
     # connection for as long as the client keeps the socket, and idle
     # sessions of one key used to exhaust the shared 100-connection pool so

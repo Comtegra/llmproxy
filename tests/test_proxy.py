@@ -2009,6 +2009,35 @@ class TestMetricsListenerDefaults(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self._listener({"enabled": False}), [])
 
 
+class TestBackendPool(unittest.IsolatedAsyncioTestCase):
+    """The shared HTTP backend pool size is configurable (#519 W3)."""
+
+    async def asyncSetUp(self):
+        self.db_fd, self.db_path = tempfile.mkstemp()
+
+    async def asyncTearDown(self):
+        os.close(self.db_fd)
+        os.unlink(self.db_path)
+
+    async def _limit(self, **extra):
+        app = await create_app({"timeout_connect": 1, "timeout_read": 1,
+            "db": {"uri": "sqlite://%s" % self.db_path}, "backends": {},
+            "metrics": {"enabled": False}, **extra})
+        limit = app["client"].connector.limit
+        await app["client"].close()
+        await app["ws_client"].close()
+        return limit
+
+    async def test_limit(self):
+        self.assertEqual(await self._limit(), 100)
+        self.assertEqual(await self._limit(backend_max_connections=7), 7)
+
+    def test_validation(self):
+        for bad in (0, -1, "5", 1.5, True):
+            with self.subTest(bad=bad), self.assertRaises(config.ConfigError):
+                config.validate({"backend_max_connections": bad})
+
+
 class TestServerHeader(LLMProxyAppTestCase):
     async def test_no_version_in_server_header(self):
         for path in ("/v1/models", "/nope", "/metrics"):

@@ -53,7 +53,8 @@ connection pool, so without any configured `concurrency` an API key may still
 have at most 32 HTTP requests in flight (further requests get 429): one key
 can no longer hold the whole pool and make everyone else's requests time out
 with 504. Set `concurrency` to change that, or `concurrency = 0` to turn the
-limit off. Realtime sessions have their own limits (see
+limit off. The pool size is `backend_max_connections` (top-level, default
+100). Realtime sessions have their own limits (see
 [Realtime transcription](#realtime-transcription-v1realtime)).
 
 ### Decision backends
