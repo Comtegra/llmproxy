@@ -22,7 +22,8 @@ class _ChatStreamUsage:
         self._last = b""
 
     def __call__(self, chunk):
-        if chunk != b"data: [DONE]\n\n":
+        # strip(): a backend may frame events with CRLF.
+        if chunk.strip() != b"data: [DONE]":
             self._last = chunk
 
     def usage(self):
