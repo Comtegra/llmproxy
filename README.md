@@ -54,7 +54,11 @@ have at most 32 HTTP requests in flight (further requests get 429): one key
 can no longer hold the whole pool and make everyone else's requests time out
 with 504. Set `concurrency` to change that, or `concurrency = 0` to turn the
 limit off. The pool size is `backend_max_connections` (top-level, default
-100). Realtime sessions have their own limits (see
+100). A client that stops reading a streamed answer (chat, messages and
+responses streams, speech audio) for `timeout_read` seconds loses the
+connection, so it cannot keep a pool connection either; a stream cut off
+this way is still billed for what the backend generated, like any client
+that disconnects mid-stream. Realtime sessions have their own limits (see
 [Realtime transcription](#realtime-transcription-v1realtime)).
 
 ### Decision backends

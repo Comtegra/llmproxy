@@ -118,7 +118,7 @@ class TestStreamThroughPrepareDisconnect(unittest.IsolatedAsyncioTestCase):
             logger = _logging.getLogger("test")
 
             def __getitem__(self, key):
-                return {}
+                return {"timeout_read": 5}
 
         class FakeReq:
             app = FakeApp()

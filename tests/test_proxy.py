@@ -141,6 +141,34 @@ class LLMProxyAppTestCase(aiohttp.test_utils.AioHTTPTestCase):
         await db.db.commit()
         await db.close()
 
+    async def stalled_client(self, path, body):
+        """Send a POST from a raw socket that then never reads the answer;
+        return (reader, writer)."""
+        raw = json.dumps(body).encode()
+        reader, writer = await asyncio.open_connection(self.server.host,
+            self.server.port)
+        writer.write(("POST %s HTTP/1.1\r\nHost: test\r\n"
+            "Authorization: Bearer mytoken\r\n"
+            "Content-Type: application/json\r\nContent-Length: %d\r\n\r\n"
+            % (path, len(raw))).encode() + raw)
+        await writer.drain()
+        return reader, writer
+
+    async def assert_cut_off(self, reader):
+        """The proxy drops a client that stopped reading (timeout_read, 1 s
+        in tests) and frees its concurrency slot."""
+        with self.assertLogs(self.app.logger, level="WARNING") as logs:
+            for held in (True, False):
+                for _ in range(800):
+                    if bool(ratelimit._concurrency) == held:
+                        break
+                    await asyncio.sleep(0.01)
+                self.assertEqual(bool(ratelimit._concurrency), held)
+        self.assertIn("stopped reading", "\n".join(logs.output))
+        # The connection is gone, though this client never closed it.
+        await asyncio.wait_for(reader.read(), 5)
+        self.assertTrue(reader.at_eof())
+
     async def get_events(self, expect=None, timeout=5.0):
         """Read the billed events.
 
@@ -2026,6 +2054,36 @@ class TestMetricsListenerDefaults(unittest.IsolatedAsyncioTestCase):
 
     async def test_disabled_means_no_listener(self):
         self.assertEqual(await self._listener({"enabled": False}), [])
+
+
+class TestSlowStreamReader(LLMProxyAppTestCase):
+    async def get_server(self, app):
+        # As deployed (app.main): handler_cancellation=False, so the handler
+        # outlives a client that goes away and drains the backend for usage.
+        class Server(aiohttp.test_utils.TestServer):
+            async def _make_runner(self, **kwargs):
+                kwargs["handler_cancellation"] = False
+                return await super()._make_runner(**kwargs)
+        return Server(app)
+
+    async def test_stream_reader_that_stops_is_cut_off_and_billed(self):
+        # Run-3 #11 / RE-03: a client that stops reading a stream held the
+        # backend connection (shared pool) and its slot for good. It is cut
+        # off after timeout_read; the backend is still drained, so the
+        # usage is billed as on any disconnect.
+        ratelimit.flush()
+        self.addCleanup(ratelimit.flush)
+        reader, writer = await self.stalled_client("/v1/chat/completions",
+            {"model": "mymodel", "stream": True, "_stream_mode": "big",
+                "messages": [{"role": "user", "content": "hi"}]})
+        try:
+            await self.assert_cut_off(reader)
+        finally:
+            writer.close()
+        self.assertListEqual(await self.get_events(expect=2), [
+            {"product": "mymodel/none/prompt", "quantity": 1},
+            {"product": "mymodel/none/completion", "quantity": 2},
+        ])
 
 
 class TestBackendPool(unittest.IsolatedAsyncioTestCase):

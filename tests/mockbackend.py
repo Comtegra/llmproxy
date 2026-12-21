@@ -76,6 +76,9 @@ async def chat(req):
     })
 
 
+BIG_STREAM_BYTES = 32 * 1024 ** 2
+
+
 async def _chat_stream(req, msg, mode):
     res = aiohttp.web.StreamResponse(
         headers={"Content-Type": "text/event-stream"})
@@ -89,6 +92,14 @@ async def _chat_stream(req, msg, mode):
         # One 2 MiB event, as echo + logprobs make the first one.
         await send({"choices": [{"delta": {"content": "hi"}}]})
         await send({"choices": [{"delta": {"content": "x" * 2 ** 21}}]})
+        await send({"choices": [],
+            "usage": {"prompt_tokens": 1, "completion_tokens": 2}})
+    elif mode == "big":
+        # BIG_STREAM_BYTES of content, more than the socket buffers hold
+        # for a client that stops reading.
+        piece = {"choices": [{"delta": {"content": "x" * 65536}}]}
+        for _ in range(BIG_STREAM_BYTES // 65536):
+            await send(piece)
         await send({"choices": [],
             "usage": {"prompt_tokens": 1, "completion_tokens": 2}})
     elif mode == "split_usage":
@@ -546,7 +557,10 @@ async def speech(req):
     if (status := req.app["speech_control"].get("status")) is not None:
         return aiohttp.web.json_response(
             {"error": {"message": "boom"}}, status=status)
-    return aiohttp.web.Response(body=SPEECH_AUDIO,
+    audio = SPEECH_AUDIO
+    if (size := req.app["speech_control"].get("size")) is not None:
+        audio = b"RIFF" + bytes(size)
+    return aiohttp.web.Response(body=audio,
         content_type="audio/" + body["response_format"])
 
 
