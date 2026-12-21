@@ -118,9 +118,10 @@ grep -rn "staging" k8s/ compose.yaml scripts/ 2>/dev/null
   command), watch it finish, report the staging URL / rollout status.
   If triggering requires credentials or an unknown mechanism → ask the
   user; do not improvise.
-* **No staging pipeline** (current state of llmproxy: GitLab CI has only
-  `test` on push and `image` on tags): skip staging, proceed to Phase 5 —
-  tag and push; the tag itself triggers the prod image build.
+* **No staging pipeline** (current state of llmproxy: GitHub Actions
+  `image.yml` builds an image on every push, with no staging deploy): skip
+  staging, proceed to Phase 5 and tag and push; the tag itself triggers the
+  prod image build.
 
 ## Phase 5 — Tag and push (prod build)
 
@@ -140,11 +141,12 @@ Propose the bump from the Phase 1 table and confirm with the user if the
 call is close (e.g. feature-vs-fix); routine bumps can proceed but must be
 stated in the report. Never retag an existing version.
 
-What the tag triggers (llmproxy, from `.gitlab-ci.yml`): kaniko builds the
-Docker image `${CI_REGISTRY_IMAGE}:${CI_COMMIT_TAG}`. The running
-deployment (k8s manifests live in the ops repo, not here) is updated
-separately by whoever owns that — mention it in the report so the user
-knows the release isn't live until rollout.
+What the tag triggers (llmproxy, from `.github/workflows/image.yml`): BuildKit
+builds and pushes `ghcr.io/comtegra/llmproxy:<tag>`, with the package version
+taken from the tag. Production is pinned to a release tag, so the release is
+not live until the tag changes in the production manifest (ops repo, not
+here). Mention that step in the report and point to
+[docs/release.md](../../../docs/release.md).
 
 ## Phase 6 — Final report
 
@@ -158,6 +160,6 @@ Summarize:
 6. Follow-ups: rollout step, CI status link if known, any caveats
    (e.g. skipped tests, known gaps)
 
-If `glab` or the GitLab API is available, offer to watch the pipeline for
-the new tag. For post-deploy verification of cluster workloads, the
+If `gh` or the GitHub API is available, offer to watch the `image.yml` run
+for the new tag. For post-deploy verification of cluster workloads, the
 `k8s-readonly` skill can inspect the CGC cluster (read-only; requires VPN).
