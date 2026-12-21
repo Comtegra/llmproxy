@@ -101,18 +101,22 @@ def drop_model(body):
 def _fetched_urls(body):
     """Yield (param, url) for the URLs Firecrawl fetches or calls: the
     target ``url`` (``urls`` of a batch) and a crawl's ``webhook`` (a URL or
-    an object with ``url``)."""
-    if isinstance(body.get("url"), str):
+    an object with ``url``). A value of any other type is yielded as it is,
+    so check_urls refuses it instead of passing it on unchecked."""
+    if body.get("url") is not None:
         yield "url", body["url"]
-    if isinstance(body.get("urls"), list):
-        for i, url in enumerate(body["urls"]):
-            if isinstance(url, str):
-                yield "urls[%d]" % i, url
+    urls = body.get("urls")
+    if isinstance(urls, list):
+        for i, url in enumerate(urls):
+            yield "urls[%d]" % i, url
+    elif urls is not None:
+        yield "urls", urls
     webhook = body.get("webhook")
-    if isinstance(webhook, str):
+    if isinstance(webhook, dict):
+        if webhook.get("url") is not None:
+            yield "webhook.url", webhook["url"]
+    elif webhook is not None:
         yield "webhook", webhook
-    elif isinstance(webhook, dict) and isinstance(webhook.get("url"), str):
-        yield "webhook.url", webhook["url"]
 
 
 def check_urls(f_req, body):
@@ -125,6 +129,9 @@ def check_urls(f_req, body):
     if not urlguard.enabled(f_req.app):
         return
     for param, url in _fetched_urls(body):
+        if not isinstance(url, str):
+            raise errors.bad_request(f_req,
+                "%r must be a URL string." % param, param=param)
         try:
             urlguard.check_url(url, default_scheme="http")
         except urlguard.Refused as e:

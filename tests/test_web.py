@@ -126,6 +126,29 @@ class TestWeb(LLMProxyAppTestCase):
         self.assertEqual(self.web_calls(), [])
         self.assertListEqual(await self.get_events(), [])
 
+    async def test_non_string_urls_are_refused(self):
+        # The guard only reads strings; any other shape must not slip past it.
+        cases = [
+            ("scrape", {"url": {"url": "http://10.0.0.1/"}}, "url"),
+            ("scrape", {"url": ["http://10.0.0.1/"]}, "url"),
+            ("scrape", {"url": 2130706433}, "url"),
+            ("scrape", {"urls": [{"url": "http://10.0.0.1/"}]}, "urls[0]"),
+            ("scrape", {"urls": "http://10.0.0.1/"}, "urls"),
+            ("crawl", {"url": "https://a.example.com",
+                "webhook": {"url": ["http://10.0.0.1/"]}}, "webhook.url"),
+            ("crawl", {"url": "https://a.example.com",
+                "webhook": ["http://10.0.0.1/"]}, "webhook"),
+        ]
+        for op, body, param in cases:
+            with self.subTest(op=op, body=body):
+                status, data = await self.post(op, body)
+                self.assertEqual(status, 400)
+                self.assertEqual(data["error"]["type"],
+                    "invalid_request_error")
+                self.assertEqual(data["error"]["param"], param)
+        self.assertEqual(self.web_calls(), [])
+        self.assertListEqual(await self.get_events(), [])
+
     async def test_public_urls_and_webhooks_pass(self):
         status, _ = await self.post("crawl", {"url": "a.example.com/docs",
             "webhook": {"url": "https://hooks.example.org/x"}})
