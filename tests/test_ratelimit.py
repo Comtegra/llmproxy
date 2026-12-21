@@ -3,6 +3,7 @@ concurrency, 429 body flavours). No aiohttp server — `slot` is driven directly
 via a tiny fake request."""
 
 import asyncio
+import contextlib
 import types
 import unittest
 
@@ -152,6 +153,63 @@ class TestConcurrency(unittest.IsolatedAsyncioTestCase):
             pass
         async with await self._slot(cfg):
             pass  # second sequential one must succeed
+
+
+class TestDefaultConcurrency(unittest.IsolatedAsyncioTestCase):
+    """Run-3 #5: without a configured concurrency one key could hold the
+    whole shared backend pool, so HTTP requests get a default per-key cap."""
+
+    def setUp(self):
+        ratelimit.flush()
+
+    def tearDown(self):
+        ratelimit.flush()
+
+    def test_resolve_default_only_when_nothing_configured(self):
+        user = {"id": "u"}
+        self.assertEqual(ratelimit.resolve(user, "m", {}, 7),
+            {"concurrency": (7, ("u",))})
+        # An explicit value at either level wins, 0 included.
+        for cfg, expected in (
+                ({"rate_limit": {"concurrency": 3}}, {"concurrency": (3, ("u",))}),
+                ({"rate_limit": {"concurrency": 0}}, {}),
+                ({"backends": {"m": {"rate_limit": {"concurrency": 0}}}}, {}),
+                ({"backends": {"m": {"rate_limit": {"concurrency": 2}}}},
+                    {"concurrency": (2, ("u", "m"))})):
+            with self.subTest(cfg=cfg):
+                self.assertEqual(ratelimit.resolve(user, "m", cfg, 7), expected)
+
+    async def _hold(self, n, config, b_cfg):
+        stack = contextlib.AsyncExitStack()
+        for _ in range(n):
+            await stack.enter_async_context(ratelimit.slot(
+                _FakeReq(config=config), {"id": "u"}, "mymodel", b_cfg))
+        return stack
+
+    async def test_http_requests_get_the_default(self):
+        limit = ratelimit.DEFAULT_CONCURRENCY
+        async with await self._hold(limit, {}, {"type": "chat"}):
+            with self.assertRaises(aiohttp.web.HTTPTooManyRequests):
+                async with ratelimit.slot(_FakeReq(config={}), {"id": "u"},
+                        "other", {"type": "embedding"}):
+                    pass
+            # Another key is not affected.
+            async with ratelimit.slot(_FakeReq(config={}), {"id": "v"},
+                    "mymodel", {"type": "chat"}):
+                pass
+        self.assertEqual(ratelimit._concurrency, {})
+
+    async def test_zero_turns_the_default_off(self):
+        n = ratelimit.DEFAULT_CONCURRENCY + 1
+        async with await self._hold(n, {"rate_limit": {"concurrency": 0}},
+                {"type": "chat"}):
+            pass
+
+    async def test_realtime_is_left_out(self):
+        # Realtime has its own pool and realtime_max_sessions_per_key.
+        async with await self._hold(ratelimit.DEFAULT_CONCURRENCY + 1, {},
+                {"type": "realtime"}):
+            pass
 
 
 class TestRejectBody(unittest.IsolatedAsyncioTestCase):
