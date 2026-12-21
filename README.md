@@ -917,6 +917,11 @@ When a user attempts to authenticate, the following query is performed to the
 `TOKEN-HASH` is replaced with the SHA256 hash of the bearer token.
 
 The documents are required to have an additional field: `user_id`.
+The key is accepted only if `cgc.rest_users` has a document with that `_id`
+whose `disabled` field is not `true` (a disabled platform account loses LLM
+access even though its keys are not expired) and which has a non-empty
+`namespace`. A key whose account is missing either is rejected with 401 and a
+warning in the log.
 
 ### Authentication cache
 

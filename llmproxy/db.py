@@ -224,6 +224,7 @@ class MongoDatabase:
             exact=False):
         # Mongo always matches the full digest; `exact` is accepted for
         # interface parity with SQLite.
+        import bson.errors
         import pymongo.errors
 
         if secret_hash == "":
@@ -243,19 +244,41 @@ class MongoDatabase:
             if key is None:
                 return []
 
+            user_id = key.get("user_id")
+            if user_id is None:
+                logger.warning("LLM API key %s has no user_id; rejecting it",
+                    key.get("_id"))
+                return []
+
+            # The platform disables an account by setting rest_users.disabled
+            # (cgc-server disable_user) without touching its API keys, so the
+            # flag has to be checked here or a disabled account keeps using
+            # every LLM endpoint. Same filter the platform uses itself.
             user = await self.db["cgc"]["rest_users"].find_one(
-                {"_id": key["user_id"]})
+                {"_id": user_id, "disabled": {"$ne": True}})
             if user is None:
                 return []
-        except pymongo.errors.PyMongoError as e:
+        except (pymongo.errors.PyMongoError, bson.errors.BSONError) as e:
             raise DatabaseError(e) from e
+
+        namespace = user.get("namespace")
+        if not isinstance(namespace, str) or not namespace:
+            # Billing needs the namespace; an incomplete account is not a
+            # valid principal (it used to crash with KeyError -> 500).
+            logger.warning("Account %s of LLM API key %s has no namespace; "
+                "rejecting the key", user_id, key.get("_id"))
+            return []
+
+        org_id = user.get("org_id")
+        tier = user.get("subscription_level")
 
         return [{
             "id": key["_id"],
-            "_user_id": key["user_id"],
-            "_namespace": user["namespace"],
-            "_org_id": str(user.get("org_id", "")),
-            "_tier": user.get("subscription_level", ""),
+            "_user_id": user_id,
+            "_namespace": namespace,
+            # Never str(None): a null org_id must not be billed to "None".
+            "_org_id": "" if org_id is None else str(org_id),
+            "_tier": "" if tier is None else tier,
             "secret": key["secret"],
             "expires": key.get("date_expiry", None),
             "comment": key.get("comment"),
