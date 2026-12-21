@@ -10,8 +10,14 @@ The proxy refuses, with a 400, URLs whose scheme is not http(s) and URLs
 whose host is an IP literal outside public unicast space (loopback, private,
 link-local, CGNAT, multicast, reserved, ... -- IPv4 in any of the decimal,
 octal, hex or shortened forms URL parsers accept, IPv6 including
-IPv4-mapped addresses) or an obviously internal name (``localhost``, names
-without a dot, ``*.local``, ``*.internal``, ``*.svc``, ...).
+IPv4-mapped addresses) or an internal name: ``localhost``, names without a
+dot, ``*.local``, ``*.internal``, ``*.svc``, ... and any name whose last
+label is not a top-level domain of the public root zone. That last rule
+covers the Kubernetes short forms (``kubernetes.default``,
+``<service>.<namespace>``) that the pods' DNS search list completes to
+cluster services. The host is read after UTS 46 mapping, as URL parsers
+do, so invisible characters (soft hyphen, zero-width space) cannot hide an
+IP address.
 
 This is a first layer only. The proxy does no DNS resolution: a public name
 that resolves to an internal address (or is rebound to one), and a public URL
@@ -25,7 +31,9 @@ import re
 import unicodedata
 import urllib.parse
 
-from . import errors
+import idna
+
+from . import errors, tlds
 
 # Not public unicast: what a fetcher outside the cluster could never reach
 # either, plus the ranges cluster networks use.
@@ -131,6 +139,13 @@ def check_host(host):
         except ValueError:
             raise Refused("its host is not a valid address") from None
         return _check_ip(ip)
+    # UTS 46, as WHATWG URL parsers and yarl (aiohttp) apply it: drops
+    # ignored code points (soft hyphen, zero-width space), so
+    # "127.0.0.\u00ad1" is the IP address it becomes for the fetcher.
+    try:
+        host = idna.uts46_remap(host, std3_rules=False, transitional=False)
+    except (idna.IDNAError, ValueError):
+        raise Refused("its host is not valid") from None
     if host.endswith("."):
         host = host[:-1]
     if not host or not _HOST_CHARS.fullmatch(host):
@@ -141,6 +156,14 @@ def check_host(host):
     if "." not in host or host in _INTERNAL_NAMES \
             or host.endswith(_INTERNAL_SUFFIXES):
         raise Refused("its host is an internal name")
+    tld = parts[-1]
+    if not tld.isascii():
+        try:
+            tld = idna.encode(tld).decode("ascii")
+        except (idna.IDNAError, UnicodeError):
+            raise Refused("its host is not valid") from None
+    if tld not in tlds.TLDS:
+        raise Refused("its host is not under a public top-level domain")
 
 
 def _whatwg_host(rest):

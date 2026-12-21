@@ -17,7 +17,9 @@ class TestCheckUrl(unittest.TestCase):
         "https://[2606:4700:4700::1111]/",
         "https://[::ffff:8.8.8.8]/",
         "https://bücher.de/",
-        "https://a.example.",
+        "https://a.example.com.",
+        "https://xn--e1afmkfd.xn--p1ai/", "https://пример.рф/",
+        "https://api.example.dev/",
     )
     INTERNAL = (
         "http://127.0.0.1/", "http://127.1/", "http://2130706433/",
@@ -44,6 +46,13 @@ class TestCheckUrl(unittest.TestCase):
         " \thttp://127.0.0.1/", "http://127.0.0.1\n/",
         "http://1.2.3.4.5/", "http://256.0.0.1/", "http://1.2.3.09/",
         "http://ex ample.com/", "http:///", "http://[::1/",
+        # UTS 46 drops these, so the fetcher connects to the IP address.
+        "http://127.0.0.\u00ad1/", "http://169.254.169.\u200b254/",
+        "http://127.0.0.1\u200d/",
+        # Kubernetes short names the pods' DNS search list completes.
+        "http://kubernetes.default/", "http://kubernetes.default:443/api",
+        "http://mongo.cgc/", "http://llmproxy.cgc-system:9090/metrics",
+        "http://a.b.notatld/",
     )
     BAD_SCHEMES = ("file:///etc/passwd", "ftp://example.com/",
         "gopher://example.com/", "javascript:alert(1)", "example.com",

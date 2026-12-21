@@ -8,6 +8,7 @@ requires-python = ">=3.11"
 dependencies = [
 	"aiohttp ~= 3.13.5",
 	"aiosqlite ~= 0.21.0",
+	"idna ~= 3.6",
 	"prometheus_client ~= 0.20.0",
 	"yarl ~= 1.20.0",
 ]
