@@ -13,7 +13,7 @@ test-job:
 image-job:
   stage: image
   image:
-    name: gcr.io/kaniko-project/executor:v1.23.2-debug
+    name: ghcr.io/osscontainertools/kaniko:v1.29.3-debug@sha256:b9229ece04c20943b9e18b01d7d9872ad65dcc633681a5109022f65b545c02a9
     entrypoint: [""]
   script:
     - /kaniko/executor
