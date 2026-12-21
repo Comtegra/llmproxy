@@ -33,7 +33,8 @@ DEFAULT_MAX_LOOKUPS = 64
 # answered 503 with Retry-After.
 LOOKUP_SLOT_WAIT = 2.0
 
-# (event loop, limit, semaphore); rebuilt when the limit changes on SIGHUP or
+# (event loop, limit, semaphore); rebuilt when the limit changes (SIGHUP
+# reloads it, see app.reload_config) or
 # the loop changes (tests run each case on a fresh loop).
 _lookup_slots = None
 

@@ -1462,6 +1462,21 @@ class TestConfigValidation(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(app["config"]["provenance"], {"enabled": False})
 
+    def test_reload_config_updates_auth_lookup_cap(self):
+        app = aiohttp.web.Application()
+        app["config"] = {"_path": "dummy.toml", "backends": {},
+            "auth_max_concurrent_lookups": 64}
+
+        old_load = config.load
+        config.load = lambda path: {"backends": {},
+            "auth_max_concurrent_lookups": 4}
+        try:
+            reload_config(app)
+        finally:
+            config.load = old_load
+
+        self.assertEqual(app["config"]["auth_max_concurrent_lookups"], 4)
+
 
 def _parse_metrics(text):
     """Parse Prometheus exposition format into {metric_name: [lines]}."""

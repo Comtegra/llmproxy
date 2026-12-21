@@ -67,6 +67,7 @@ timeout_read = 60  # response timeout (global default sock_read; override per-ba
 # random keys can cost (on SQLite one connection and thread each). A request
 # that finds no free slot within 2 seconds gets 503 with Retry-After.
 # Concurrent misses for the same key share one lookup. Default 64; 0 = no cap.
+# Reloaded on SIGHUP.
 #auth_max_concurrent_lookups = 64
 
 # Allowed HTTP origins
