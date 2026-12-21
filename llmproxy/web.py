@@ -13,7 +13,7 @@ import re
 import aiohttp.web
 import yarl
 
-from . import auth, billing, errors, files, metrics, proxy
+from . import auth, billing, errors, files, metrics, proxy, urlguard
 
 BACKEND_TYPE = "web"
 OWNER_HEADER = "X-Owner-Id"
@@ -98,15 +98,52 @@ def drop_model(body):
     body.pop("model", None)
 
 
+def _fetched_urls(body):
+    """Yield (param, url) for the URLs Firecrawl fetches or calls: the
+    target ``url`` (``urls`` of a batch) and a crawl's ``webhook`` (a URL or
+    an object with ``url``)."""
+    if isinstance(body.get("url"), str):
+        yield "url", body["url"]
+    if isinstance(body.get("urls"), list):
+        for i, url in enumerate(body["urls"]):
+            if isinstance(url, str):
+                yield "urls[%d]" % i, url
+    webhook = body.get("webhook")
+    if isinstance(webhook, str):
+        yield "webhook", webhook
+    elif isinstance(webhook, dict) and isinstance(webhook.get("url"), str):
+        yield "webhook.url", webhook["url"]
+
+
+def check_urls(f_req, body):
+    """Refuse (400) URLs to internal hosts before Firecrawl fetches them.
+
+    Firecrawl reads a URL without a scheme as http://, so this does too.
+    Names that resolve to internal addresses, redirects and links a crawl
+    follows are left to the egress policy of the Firecrawl pods (see
+    urlguard)."""
+    if not urlguard.enabled(f_req.app):
+        return
+    for param, url in _fetched_urls(body):
+        try:
+            urlguard.check_url(url, default_scheme="http")
+        except urlguard.Refused as e:
+            raise urlguard.refuse(f_req, param, e) from None
+
+
 async def operation(f_req):
     """POST /v1/web/{scrape,search,map,crawl} -> gateway /v2/<op>."""
     app = f_req.app
     user = await auth.require_auth(f_req)
     op = f_req.match_info["op"]
 
+    def transform(body):
+        check_urls(f_req, body)
+        drop_model(body)
+
     async with proxy.request(f_req, user=user, backend_type=BACKEND_TYPE,
             path="v2/" + op, default_model=default_backend(app),
-            body_transform=drop_model,
+            body_transform=transform,
             backend_headers={OWNER_HEADER: str(user["id"])}) as (
                 b_res, b_name, b_cfg):
         await proxy.check_response(app, b_name, b_res,
