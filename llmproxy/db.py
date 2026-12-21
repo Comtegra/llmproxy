@@ -19,6 +19,10 @@ logger = logging.getLogger(__name__)
 _mongo_clients = {}
 _mongo_lock = asyncio.Lock()
 
+# SQLite schema version stamped in PRAGMA user_version. 2 added the index on
+# api_key.secret.
+SQLITE_SCHEMA_VERSION = 2
+
 # Default serverSelectionTimeoutMS for Mongo clients (see MongoDatabase._connect).
 SERVER_SELECTION_TIMEOUT_MS = 5000
 
@@ -302,22 +306,25 @@ class SqliteDatabase:
         self.db = await aiosqlite.connect(path)
         logger.debug("Connected to database")
 
-        # user_version is the schema-initialization marker (0 = uninitialized).
-        # schema.sql is idempotent (CREATE TABLE IF NOT EXISTS), so applying it
-        # to a version-0 database that already has the tables — e.g. one made
-        # with `sqlite3 db.sqlite < schema.sql`, which does not stamp
-        # user_version — is safe and simply heals the marker to 1. NOTE: this is
-        # a single-version init, not a migration ladder; a future schema v2 needs
-        # real migrations here, and a divergent v0 table would be accepted as-is
-        # (surfacing only at query time) rather than failing loudly at startup.
+        # user_version is the schema marker (0 = uninitialized). schema.sql is
+        # idempotent (CREATE ... IF NOT EXISTS), so re-applying it to any older
+        # version is safe: a version-0 database that already has the tables
+        # (e.g. one made with `sqlite3 db.sqlite < schema.sql`, which does not
+        # stamp user_version) simply heals the marker, and a version-1 database
+        # gains what was added since (the api_key.secret index). NOTE: this
+        # only supports additive changes; a schema that alters existing
+        # tables needs real migrations here, and a divergent table is accepted
+        # as-is (surfacing only at query time) rather than failing at startup.
         cur = await self.db.execute("PRAGMA user_version")
         ver, = await cur.fetchone()
-        if ver == 0:
+        if ver < SQLITE_SCHEMA_VERSION:
             schema = importlib.resources.files("llmproxy") \
                 .joinpath("schema.sql").read_text()
             await self.db.executescript(schema)
-            await self.db.execute("PRAGMA user_version = 1")
-            logger.info("Initialized database to version 1")
+            await self.db.execute(
+                "PRAGMA user_version = %d" % SQLITE_SCHEMA_VERSION)
+            logger.info("Initialized database to version %d",
+                SQLITE_SCHEMA_VERSION)
 
         self.db.row_factory = self.dict_factory
 

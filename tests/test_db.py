@@ -4,7 +4,7 @@ import sqlite3
 import tempfile
 import unittest
 
-from llmproxy.db import SqliteDatabase
+from llmproxy.db import SQLITE_SCHEMA_VERSION, SqliteDatabase
 
 
 def _user_version(path):
@@ -28,7 +28,7 @@ class TestSqliteInit(unittest.IsolatedAsyncioTestCase):
     documented `sqlite3 db.sqlite < schema.sql` setup produces (the sqlite CLI
     does not stamp user_version). Re-applying the schema must not crash, so the
     schema is idempotent (CREATE TABLE IF NOT EXISTS) and the initializer heals
-    the version marker to 1.
+    the version marker.
     """
 
     def setUp(self):
@@ -38,7 +38,7 @@ class TestSqliteInit(unittest.IsolatedAsyncioTestCase):
     def tearDown(self):
         os.unlink(self.path)
 
-    async def test_empty_db_is_initialized_to_version_1(self):
+    async def test_empty_db_is_initialized_to_current_version(self):
         self.assertEqual(_user_version(self.path), 0)  # precondition
 
         db = await SqliteDatabase.create("sqlite://%s" % self.path)
@@ -48,7 +48,7 @@ class TestSqliteInit(unittest.IsolatedAsyncioTestCase):
         finally:
             await db.close()
 
-        self.assertEqual(_user_version(self.path), 1)
+        self.assertEqual(_user_version(self.path), SQLITE_SCHEMA_VERSION)
 
     async def test_preexisting_schema_does_not_crash(self):
         # Simulate `sqlite3 db.sqlite < schema.sql`: tables exist, version 0.
@@ -64,17 +64,17 @@ class TestSqliteInit(unittest.IsolatedAsyncioTestCase):
             await db.close()
 
         # Version healed so subsequent boots skip re-initialization.
-        self.assertEqual(_user_version(self.path), 1)
+        self.assertEqual(_user_version(self.path), SQLITE_SCHEMA_VERSION)
 
-    async def test_reopen_at_version_1_is_noop(self):
-        # First create() initializes to v1; a second create() must take the
-        # skip path (user_version already 1) without error and preserve data.
+    async def test_reopen_at_current_version_is_noop(self):
+        # First create() initializes; a second create() must take the skip
+        # path (user_version already current) without error and preserve data.
         db = await SqliteDatabase.create("sqlite://%s" % self.path)
         await db.db.execute(
             "INSERT INTO api_key (id, secret, type) VALUES ('u', 'abc', 'LLM')")
         await db.db.commit()
         await db.close()
-        self.assertEqual(_user_version(self.path), 1)
+        self.assertEqual(_user_version(self.path), SQLITE_SCHEMA_VERSION)
 
         db = await SqliteDatabase.create("sqlite://%s" % self.path)
         try:
@@ -101,7 +101,7 @@ class TestSqliteInit(unittest.IsolatedAsyncioTestCase):
         finally:
             await db.close()
 
-        self.assertEqual(_user_version(self.path), 1)
+        self.assertEqual(_user_version(self.path), SQLITE_SCHEMA_VERSION)
 
     async def test_preexisting_data_is_preserved(self):
         # Healing an un-versioned database must never drop existing rows.
@@ -119,11 +119,38 @@ class TestSqliteInit(unittest.IsolatedAsyncioTestCase):
             await db.close()
 
         self.assertEqual(len(rows), 1)
-        self.assertEqual(_user_version(self.path), 1)
+        self.assertEqual(_user_version(self.path), SQLITE_SCHEMA_VERSION)
 
+    async def test_version_1_database_gains_secret_index(self):
+        # A database initialized by an older proxy (user_version 1, no index):
+        # every unknown key on the auth path was a full table scan (RE-02).
+        conn = sqlite3.connect(self.path)
+        conn.executescript("""
+            CREATE TABLE event_oneoff (id INTEGER PRIMARY KEY, created TEXT,
+                api_key TEXT, product TEXT, quantity INTEGER, rid TEXT);
+            CREATE TABLE api_key (id TEXT PRIMARY KEY, secret BLOB, type TEXT,
+                expires TEXT, comment TEXT);
+            INSERT INTO api_key (id, secret, type) VALUES ('u', 'abc', 'LLM');
+            PRAGMA user_version = 1;
+            """)
+        conn.close()
 
-if __name__ == "__main__":
-    unittest.main()
+        db = await SqliteDatabase.create("sqlite://%s" % self.path)
+        try:
+            self.assertEqual(len(await db.user_list("abc", exact=True)), 1)
+        finally:
+            await db.close()
+
+        self.assertEqual(_user_version(self.path), SQLITE_SCHEMA_VERSION)
+        conn = sqlite3.connect(self.path)
+        try:
+            plan = " ".join(r[-1] for r in conn.execute(
+                "EXPLAIN QUERY PLAN SELECT id FROM api_key "
+                "WHERE type = 'LLM' AND secret = ?", ("abc",)))
+        finally:
+            conn.close()
+        self.assertIn("api_key_secret", plan)
+        self.assertNotIn("SCAN api_key", plan)
 
 
 class TestSqliteExpiry(unittest.IsolatedAsyncioTestCase):
@@ -220,3 +247,7 @@ class TestSqliteCommitFailure(unittest.IsolatedAsyncioTestCase):
                 await self.db.user_create("cd" * 32)
             with self.assertRaises(DatabaseError):
                 await self.db.user_update({"id": "x"}, comment="c")
+
+
+if __name__ == "__main__":
+    unittest.main()
