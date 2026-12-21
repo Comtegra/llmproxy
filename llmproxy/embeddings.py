@@ -1,6 +1,3 @@
-import decimal
-import json
-
 import aiohttp
 
 from . import auth, billing, metrics, proxy
@@ -21,11 +18,11 @@ async def embeddings(f_req):
             request_id=f_req["request_id"])
 
         body = await proxy.read_body(f_req, b_name, b_res)
-        data = json.loads(body, parse_float=decimal.Decimal)
+        # Forwarded as the backend sent it: only usage is read.
+        usage = proxy.reply_usage(body)
         f_hdrs = {"Content-Type":
             b_res.headers.get("Content-Type", "application/octet-stream")}
         f_res = aiohttp.web.Response(body=body, headers=f_hdrs)
-        usage = data["usage"]
 
         await billing.record(f_req, user, {
             "%s/%s/embedding" % (b_name, b_cfg["device"]):

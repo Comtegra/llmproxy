@@ -1,9 +1,11 @@
 import asyncio
 import contextlib
+import decimal
 import functools
 import hashlib
 import hmac
 import json
+import math
 import os
 import tempfile
 import time
@@ -454,9 +456,67 @@ async def check_response(app, b_name, b_res, expected_status=200,
 
 
 # Default cap on a non-streaming backend reply that the proxy buffers and
-# parses (top-level max_response_body). A safety net, set well above any
-# legitimate reply: large embedding batches run to tens of MiB.
+# parses (top-level max_response_body). A safety net, set above any
+# legitimate reply: the largest is an embedding batch, and 2048 inputs of
+# 4096 dimensions take about 180 MB as JSON floats (~21 bytes a number).
 RESPONSE_BODY_LIMIT = 256 * 1024 * 1024
+
+
+def _parse_float(text):
+    value = float(text)
+    if math.isinf(value):
+        # A finite literal beyond double range: kept exact, so that
+        # provenance.mark sees it cannot be re-emitted and forwards the
+        # upstream bytes (a float inf would re-serialize as bare Infinity).
+        return decimal.Decimal(text)
+    return value
+
+
+def parse_reply(body):
+    """Parse a non-streaming JSON reply from a backend.
+
+    Numbers become floats, not Decimals: a reply can hold millions of them
+    (logprobs, embedding vectors), and a Decimal is over four times the size
+    of a float, which made a reply near max_response_body cost gigabytes
+    (audit run-3 #6, #8, #25). Billing reads only ``usage``, whose token
+    counts are ints either way; a re-serialized body is the same as before,
+    since the floats are the doubles any JSON client reads."""
+    return json.loads(body, parse_float=_parse_float)
+
+
+_JSON_WS = b" \t\n\r"
+# How far from the end of a reply its trailing ``usage`` object may start.
+_USAGE_TAIL = 64 * 1024
+
+
+def reply_usage(body):
+    """The top-level ``usage`` object of a JSON reply, cheaply when possible.
+
+    For a reply that is only forwarded as-is (embeddings), parsing every
+    vector just to read ``usage`` costs several times the body in memory and
+    blocks the worker for seconds. vLLM and OpenAI put ``usage`` last, so it
+    is decoded from the tail when the reply ends with a top-level
+    ``"usage": {...}``. In valid JSON a ``"usage"`` preceded by ``,`` or ``{``
+    is a key (an unescaped quote can't follow those in a string), and one
+    whose object is followed only by the closing ``}`` belongs to the
+    outermost object. Anything else: the whole reply is parsed.
+    """
+    start = body.rfind(b'"usage"', max(0, len(body) - _USAGE_TAIL))
+    if start != -1:
+        i = start - 1
+        while i >= 0 and body[i] in _JSON_WS:
+            i -= 1
+        if i >= 0 and body[i] in b",{":
+            tail = body[start + len(b'"usage"'):].lstrip(_JSON_WS)
+            if tail[:1] == b":":
+                try:
+                    text = tail[1:].decode("utf-8").lstrip()
+                    usage, end = json.JSONDecoder().raw_decode(text)
+                except ValueError:
+                    usage = None
+                if isinstance(usage, dict) and text[end:].strip() == "}":
+                    return usage
+    return parse_reply(body)["usage"]
 
 
 async def read_body(f_req, b_name, b_res, limit=None):
