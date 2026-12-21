@@ -188,3 +188,58 @@ def check_url(url, *, default_scheme=None, allow_data=False):
 def refuse(f_req, param, reason):
     return errors.bad_request(f_req,
         "The URL in %r is not allowed: %s." % (param, reason), param=param)
+
+
+# Content-part keys whose value (a string, or an object with ``url``) is a
+# URL the backend downloads: OpenAI chat (image_url, audio_url, video_url),
+# Responses (input_image.image_url, input_file.file_url, mcp server_url).
+MEDIA_KEYS = ("image_url", "audio_url", "video_url", "file_url", "server_url")
+# Where a chat-type request carries them.
+MEDIA_ROOTS = ("messages", "input", "tools", "mcp_servers")
+
+
+def _media_urls(body):
+    """Yield (param, url) for every URL a chat-type backend may fetch."""
+    stack = [(root, body[root]) for root in MEDIA_ROOTS if root in body]
+    while stack:
+        path, node = stack.pop()
+        if isinstance(node, dict):
+            for key in MEDIA_KEYS:
+                value = node.get(key)
+                if isinstance(value, str):
+                    yield "%s.%s" % (path, key), value
+                elif isinstance(value, dict) \
+                        and isinstance(value.get("url"), str):
+                    yield "%s.%s.url" % (path, key), value["url"]
+            # Anthropic image/document source {"type": "url", "url": ...}
+            # and mcp_servers entries.
+            if node.get("type") == "url" and isinstance(node.get("url"), str):
+                yield path + ".url", node["url"]
+            for key, value in node.items():
+                if isinstance(value, (dict, list)):
+                    stack.append(("%s.%s" % (path, key), value))
+        elif isinstance(node, list):
+            for i, value in enumerate(node):
+                if isinstance(value, (dict, list)):
+                    stack.append(("%s[%d]" % (path, i), value))
+
+
+def check_media(f_req, body):
+    """body_transform part for chat, messages and responses: refuse (400)
+    media URLs to internal hosts; ``data:`` URLs pass."""
+    if not enabled(f_req.app):
+        return
+    for param, url in _media_urls(body):
+        try:
+            check_url(url, allow_data=True)
+        except Refused as e:
+            raise refuse(f_req, param, e) from None
+
+
+def media_transform(f_req, then=None):
+    """A body_transform that checks media URLs, then runs ``then``."""
+    def transform(body):
+        check_media(f_req, body)
+        if then is not None:
+            then(body)
+    return transform

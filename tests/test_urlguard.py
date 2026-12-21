@@ -4,6 +4,8 @@ import unittest
 
 from llmproxy import config, urlguard
 
+from .test_proxy import LLMProxyAppTestCase
+
 
 class TestCheckUrl(unittest.TestCase):
     PUBLIC = (
@@ -85,3 +87,82 @@ class TestSecurityConfig(unittest.TestCase):
             with self.subTest(security=security):
                 with self.assertRaises(config.ConfigError):
                     config.validate({"security": security})
+
+
+class TestMediaUrls(LLMProxyAppTestCase):
+    """Chat-type endpoints refuse media URLs the backend would fetch from an
+    internal host (vLLM downloads image_url/audio_url/video_url)."""
+
+    AUTH = {"Authorization": "Bearer mytoken"}
+    BAD = "http://169.254.169.254/latest/meta-data/"
+
+    async def post(self, path, body):
+        async with self.client.post(path, json=body,
+                headers=self.AUTH) as res:
+            return res.status, await res.json()
+
+    def chat(self, part):
+        return {"model": "mymodel", "messages": [{"role": "user",
+            "content": [{"type": "text", "text": "what is it?"}, part]}]}
+
+    async def test_internal_media_urls_never_reach_the_backend(self):
+        cases = [
+            ("/v1/chat/completions", self.chat({"type": "image_url",
+                "image_url": {"url": self.BAD}}),
+                "messages[0].content[1].image_url.url"),
+            ("/v1/chat/completions", self.chat({"type": "audio_url",
+                "audio_url": {"url": "http://localhost:8000/a.wav"}}),
+                "messages[0].content[1].audio_url.url"),
+            ("/v1/chat/completions", self.chat({"type": "video_url",
+                "video_url": {"url": "http://[::1]/v.mp4"}}),
+                "messages[0].content[1].video_url.url"),
+            ("/v1/chat/completions", self.chat({"type": "image_url",
+                "image_url": "file:///etc/passwd"}),
+                "messages[0].content[1].image_url"),
+            ("/v1/responses", {"model": "mymodel", "input": [{"role": "user",
+                "content": [{"type": "input_image", "image_url": self.BAD}]}]},
+                "input[0].content[0].image_url"),
+            ("/v1/responses", {"model": "mymodel", "input": [{"role": "user",
+                "content": [{"type": "input_file",
+                    "file_url": "http://10.0.0.1/x.pdf"}]}]},
+                "input[0].content[0].file_url"),
+            ("/v1/messages", {"model": "mymodel", "max_tokens": 10,
+                "messages": [{"role": "user", "content": [{"type": "image",
+                    "source": {"type": "url", "url": self.BAD}}]}]}, None),
+            ("/v1/messages", {"model": "mymodel", "max_tokens": 10,
+                "messages": [{"role": "user", "content": [{
+                    "type": "tool_result", "tool_use_id": "t", "content": [{
+                        "type": "image", "source": {"type": "url",
+                            "url": "http://api.default.svc/"}}]}]}]}, None),
+        ]
+        for path, body, param in cases:
+            with self.subTest(path=path, param=param):
+                status, data = await self.post(path, body)
+                self.assertEqual(status, 400)
+                if path == "/v1/messages":
+                    self.assertEqual(data["type"], "error")
+                    self.assertEqual(data["error"]["type"],
+                        "invalid_request_error")
+                else:
+                    self.assertEqual(data["error"]["param"], param)
+        self.assertNotIn("/v1/chat/completions", self.backend.app["paths"])
+        self.assertNotIn("/v1/responses", self.backend.app["paths"])
+        self.assertNotIn("/v1/messages", self.backend.app["paths"])
+        self.assertListEqual(await self.get_events(), [])
+
+    async def test_public_and_data_urls_pass(self):
+        for url in ("data:image/png;base64,iVBORw0KGgo=",
+                "https://upload.example.org/cat.png"):
+            with self.subTest(url=url):
+                status, _ = await self.post("/v1/chat/completions",
+                    self.chat({"type": "image_url", "image_url": {"url": url}}))
+                self.assertEqual(status, 200)
+        sent = self.backend.app["chat_bodies"][-1]
+        self.assertEqual(sent["messages"][0]["content"][1]["image_url"]["url"],
+            "https://upload.example.org/cat.png")
+
+    async def test_check_can_be_turned_off(self):
+        self.app["config"]["security"] = {"block_internal_urls": False}
+        status, _ = await self.post("/v1/chat/completions",
+            self.chat({"type": "image_url", "image_url": {"url": self.BAD}}))
+        self.assertEqual(status, 200)
