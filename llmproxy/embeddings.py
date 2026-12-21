@@ -1,6 +1,6 @@
 import aiohttp
 
-from . import auth, billing, metrics, proxy
+from . import auth, billing, metrics, proxy, urlguard
 
 
 # Frontend related variables are prefixed with f_.
@@ -10,8 +10,10 @@ async def embeddings(f_req):
 
     user = await auth.require_auth(f_req)
 
-    async with proxy.request(f_req, user=user,
-            backend_type="embedding") as (b_res, b_name, b_cfg):
+    # Multimodal embedding models (vLLM) take chat-style `messages` with
+    # image URLs, which the backend downloads: same check as chat.
+    async with proxy.request(f_req, urlguard.media_transform(f_req),
+            user=user, backend_type="embedding") as (b_res, b_name, b_cfg):
         app.logger.debug("Backend request completed")
 
         await proxy.check_response(app, b_name, b_res,
