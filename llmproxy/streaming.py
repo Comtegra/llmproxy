@@ -1,3 +1,4 @@
+import asyncio
 import contextlib
 import decimal
 import json
@@ -122,6 +123,29 @@ async def drain(read_block, write_block, on_chunk, on_disconnect=None,
                 on_disconnect(e)
 
 
+async def write_in_time(f_req, aw):
+    """Await one write to the client (``prepare``, ``write``, ``write_eof``),
+    giving up after ``timeout_read`` seconds.
+
+    A client that stops reading makes aiohttp's write wait in drain() for
+    good, and the handler keeps its backend connection (of the shared pool)
+    and its concurrency slot all that time (audit run-3 #5/#11, RE-03). On
+    timeout the connection is aborted -- not closed, which would keep
+    flushing the buffered data -- and asyncio.TimeoutError is raised. It is
+    an OSError since Python 3.11, so callers treat it like a disconnect.
+    """
+    timeout = f_req.app["config"]["timeout_read"]
+    try:
+        return await asyncio.wait_for(aw, timeout)
+    except asyncio.TimeoutError:
+        f_req.app.logger.warning(
+            "Client stopped reading for %ss; connection dropped: "
+            "request_id=%s", timeout, f_req["request_id"])
+        if (transport := f_req.transport) is not None:
+            transport.abort()
+        raise
+
+
 def set_prepared_headers(f_req, f_res):
     """Set the headers the middlewares add, on a response the handler prepares.
 
@@ -165,7 +189,7 @@ async def stream_through(f_req, b_res, on_chunk, extra_headers=None):
     # which wrapped prepare in the same try/except as the write loop).
     disconnected = False
     try:
-        await f_res.prepare(f_req)
+        await write_in_time(f_req, f_res.prepare(f_req))
     except OSError as e:
         app.logger.info("Client disconnected: %s", e)
         disconnected = True
@@ -173,8 +197,11 @@ async def stream_through(f_req, b_res, on_chunk, extra_headers=None):
     read_block = EventReader(b_res.content, app["config"].get(
         "max_sse_event_bytes", MAX_EVENT_BYTES_DEFAULT))
 
+    # A client that stops reading is cut off like one that disconnects: the
+    # drain keeps reading the backend for usage, so it is billed as before.
     try:
-        await drain(read_block, f_res.write, on_chunk,
+        await drain(read_block, lambda chunk: write_in_time(f_req,
+                f_res.write(chunk)), on_chunk,
             on_disconnect=lambda e: app.logger.info("Client disconnected: %s",
                 e),
             disconnected=disconnected)
@@ -188,6 +215,6 @@ async def stream_through(f_req, b_res, on_chunk, extra_headers=None):
         raise
 
     with contextlib.suppress(OSError):
-        await f_res.write_eof()
+        await write_in_time(f_req, f_res.write_eof())
 
     return f_res

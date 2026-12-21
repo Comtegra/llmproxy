@@ -5,7 +5,10 @@ nothing and let documentation list the voices and play their samples).
 Billed per character of the client's ``input`` as one ONEOFF event
 ``{backend}/{device}/speak``, recorded once the backend answers 200: the
 backend sends its headers only after the whole synthesis, so the work is done
-by then and a client that stops reading the audio is still billed.
+by then and a client that stops reading the audio is still billed. Each
+write to the client must finish within ``timeout_read``, else the connection
+is dropped (streaming.write_in_time), so such a client cannot keep the
+backend connection and its slot.
 """
 import json
 
@@ -77,11 +80,28 @@ async def speech(f_req):
             **provenance.headers(app["config"]),
         })
         streaming.set_prepared_headers(f_req, f_res)
-        await f_res.prepare(f_req)
-        async for chunk in b_res.content.iter_chunked(CHUNK_BYTES):
-            await f_res.write(chunk)
-        await f_res.write_eof()
+        # Billed already: the audio is synthesized before the 200.
+        if await _write(f_req, f_res.prepare(f_req)):
+            async for chunk in b_res.content.iter_chunked(CHUNK_BYTES):
+                if not await _write(f_req, f_res.write(chunk)):
+                    break
+            else:
+                await _write(f_req, f_res.write_eof())
         return f_res
+
+
+async def _write(f_req, aw):
+    """Write to the client; False once it is gone or stopped reading.
+
+    Only around the writes: a backend error while reading the audio is an
+    OSError too and must keep its own handling (proxy.backend_errors).
+    """
+    try:
+        await streaming.write_in_time(f_req, aw)
+    except OSError as e:
+        f_req.app.logger.info("Client disconnected: %s", e)
+        return False
+    return True
 
 
 def front_voice(voice):

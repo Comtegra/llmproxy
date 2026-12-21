@@ -8,6 +8,8 @@ port = 8080
 # Backend timeouts
 timeout_connect = 5  # connection timeout
 timeout_read = 60  # response timeout (global default sock_read; override per-backend)
+# timeout_read also bounds each write of a streamed answer to the client: a
+# client that stops reading that long is disconnected.
 
 # Largest non-streaming backend reply the proxy buffers and parses, bytes
 # (default 256 MiB). Above it the client gets 502 and nothing is billed.

@@ -1,4 +1,4 @@
-from llmproxy import config
+from llmproxy import config, ratelimit
 
 from .test_proxy import LLMProxyAppTestCase, _parse_metrics
 from . import mockbackend
@@ -50,6 +50,22 @@ class TestSpeech(LLMProxyAppTestCase):
         self.assertListEqual(await self.get_events(), [
             {"product": "mytts/a5000/speak", "quantity": len(text)}])
         self.assertEqual(await self.characters() - before, len(text))
+
+    async def test_reader_that_stops_is_cut_off(self):
+        # Run-3 #11: a client that stops reading the audio held the backend
+        # connection (shared pool) and its slot for good. It is cut off
+        # after timeout_read, billed once, like any client that goes away.
+        ratelimit.flush()
+        self.addCleanup(ratelimit.flush)
+        self.backend.app["speech_control"]["size"] = 32 * 1024 ** 2
+        reader, writer = await self.stalled_client("/v1/audio/speech",
+            {"input": "abc"})
+        try:
+            await self.assert_cut_off(reader)
+        finally:
+            writer.close()
+        self.assertListEqual(await self.get_events(), [
+            {"product": "mytts/a5000/speak", "quantity": 3}])
 
     async def test_named_model_and_formats(self):
         for fmt in ("wav", "flac", "ogg"):
