@@ -150,6 +150,22 @@ class TestMediaUrls(LLMProxyAppTestCase):
         self.assertNotIn("/v1/messages", self.backend.app["paths"])
         self.assertListEqual(await self.get_events(), [])
 
+    async def test_embeddings_messages_are_checked(self):
+        # vLLM multimodal embeddings take chat-style messages with images.
+        body = {"model": "myembedding", "messages": [{"role": "user",
+            "content": [{"type": "image_url",
+                "image_url": {"url": self.BAD}}]}]}
+        status, data = await self.post("/v1/embeddings", body)
+        self.assertEqual(status, 400)
+        self.assertEqual(data["error"]["param"],
+            "messages[0].content[0].image_url.url")
+        self.assertNotIn("/v1/embeddings", self.backend.app["paths"])
+        self.assertListEqual(await self.get_events(), [])
+
+        status, _ = await self.post("/v1/embeddings",
+            {"model": "myembedding", "input": "hello"})
+        self.assertEqual(status, 200)
+
     async def test_public_and_data_urls_pass(self):
         for url in ("data:image/png;base64,iVBORw0KGgo=",
                 "https://upload.example.org/cat.png"):
