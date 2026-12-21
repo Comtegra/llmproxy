@@ -1,12 +1,16 @@
+import asyncio
 import contextlib
+import functools
 import hashlib
 import hmac
 import json
 import os
+import tempfile
 import time
 import traceback
 
 import aiohttp
+import multidict
 import yarl
 from aiohttp import http_exceptions
 
@@ -76,17 +80,112 @@ def _raised_at(e):
         code.co_name)
 
 
+# Defaults for the non-file parts of a multipart upload (top-level
+# max_form_field / max_form_fields). The upload forms carry a model name and a
+# few short options; whisper's prompt is at most 224 tokens.
+FORM_FIELD_LIMIT = 64 * 1024
+FORM_FIELDS_LIMIT = 100
+
+
+def _form_too_large(f_req, message, limit, size):
+    return errors.json_error(f_req,
+        functools.partial(aiohttp.web.HTTPRequestEntityTooLarge, limit, size),
+        message, openai_type="invalid_request_error",
+        anthropic_type="request_too_large")
+
+
+async def _read_form(f_req):
+    """Parse a multipart/form-data body like aiohttp's ``post()``, bounded.
+
+    ``post()`` buffers every non-file part whole (then copies it to decode
+    it), bounded only by client_max_size, 2 GiB by default on the upload
+    routes: one request could make the single worker hold gigabytes (audit
+    run-3 #10). Here a non-file part is capped at ``max_form_field`` bytes
+    and the form at ``max_form_fields`` parts; over either: 413. File parts
+    are still spooled to a temporary file, and the whole body is still
+    bounded by client_max_size. Same result type and the same values as
+    ``post()``: FileField for files, str for text parts, bytearray otherwise.
+    """
+    cfg = f_req.app["config"]
+    field_limit = cfg.get("max_form_field", FORM_FIELD_LIMIT)
+    fields_limit = cfg.get("max_form_fields", FORM_FIELDS_LIMIT)
+    max_size = f_req._client_max_size
+    loop = asyncio.get_running_loop()
+    out = multidict.MultiDict()
+    try:
+        reader = await f_req.multipart()
+        size = 0
+        count = 0
+        while (field := await reader.next()) is not None:
+            count += 1
+            if count > fields_limit:
+                raise _form_too_large(f_req,
+                    "Too many multipart/form-data parts (at most %d)." %
+                        fields_limit, fields_limit, count)
+            if not isinstance(field, aiohttp.BodyPartReader):
+                raise ValueError(
+                    "To decode nested multipart you need to use custom reader")
+            if field.name is None:
+                raise ValueError("Multipart field missing name.")
+            field_ct = field.headers.get(aiohttp.hdrs.CONTENT_TYPE)
+            if field.filename:
+                tmp = await loop.run_in_executor(None, tempfile.TemporaryFile)
+                # In ``out`` before it is written, so a failure while it is
+                # written closes it too.
+                out.add(field.name, aiohttp.web.FileField(field.name,
+                    field.filename, tmp,
+                    field_ct or "application/octet-stream", field.headers))
+                while chunk := await field.read_chunk(size=2**18):
+                    async for decoded in field.decode_iter(chunk):
+                        await loop.run_in_executor(None, tmp.write, decoded)
+                        size += len(decoded)
+                        if 0 < max_size < size:
+                            raise aiohttp.web.HTTPRequestEntityTooLarge(
+                                max_size=max_size, actual_size=size)
+                await loop.run_in_executor(None, tmp.seek, 0)
+            else:
+                raw = bytearray()
+                while chunk := await field.read_chunk():
+                    size += len(chunk)
+                    if 0 < max_size < size:
+                        raise aiohttp.web.HTTPRequestEntityTooLarge(
+                            max_size=max_size, actual_size=size)
+                    if len(raw) + len(chunk) > field_limit:
+                        raise _form_too_large(f_req,
+                            "Form field %r is too large (at most %d bytes)." %
+                                (field.name[:64], field_limit),
+                            field_limit, len(raw) + len(chunk))
+                    raw.extend(chunk)
+                value = bytearray()
+                async for decoded in field.decode_iter(raw):
+                    value.extend(decoded)
+                if field_ct is None or field_ct.startswith("text/"):
+                    out.add(field.name,
+                        value.decode(field.get_charset(default="utf-8")))
+                else:
+                    out.add(field.name, value)
+    except BaseException:
+        # Close the spooled files now rather than when the GC finds them.
+        for value in out.values():
+            if isinstance(value, aiohttp.web.FileField):
+                value.file.close()
+        raise
+    # Where post() keeps its result: aiohttp closes the spooled files in it
+    # when the request is finished (BaseRequest._finish).
+    f_req._post = multidict.MultiDictProxy(out)
+    return f_req._post
+
+
 async def _read_body(f_req):
     """Parse the JSON or multipart body, or raise a 400 if it is malformed."""
     multipart = f_req.content_type == "multipart/form-data"
     try:
-        body = await (f_req.post() if multipart else f_req.json())
+        body = await (_read_form(f_req) if multipart else f_req.json())
     except BaseException as e:
-        # aiohttp only closes the temp files post() spools file parts to
-        # after a successful post(). Otherwise they live on in its frame,
-        # which this traceback (or an exception chained to it) keeps until
-        # the cyclic GC runs. Clearing the frames frees them now, whatever
-        # went wrong.
+        # The temp files _read_form spools file parts to live on in its
+        # frame, which this traceback (or an exception chained to it) keeps
+        # until the cyclic GC runs. Clearing the frames frees them now,
+        # whatever went wrong.
         traceback.clear_frames(e.__traceback__)
         if not _is_malformed_body(e):
             raise

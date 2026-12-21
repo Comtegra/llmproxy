@@ -556,6 +556,82 @@ class TestChat(LLMProxyAppTestCase):
             {"product": "mywhisper/none/transcription", "quantity": 12.5},
         ])
 
+    async def _transcribe(self, *fields, file=b"RIFFfake"):
+        form = aiohttp.FormData()
+        form.add_field("model", "mywhisper")
+        for name, value in fields:
+            form.add_field(name, value)
+        form.add_field("file", file, filename="a.wav",
+            content_type="audio/wav")
+        seen = len(self.backend.app["transcription_forms"])
+        req = self.client.request("POST", "/v1/audio/transcriptions",
+            headers={"Authorization": "Bearer mytoken"}, data=form)
+        async with req as res:
+            data = await res.json()
+            return (res.status, data,
+                self.backend.app["transcription_forms"][seen:])
+
+    async def test_large_form_field_rejected(self):
+        # Run-3 #10: a non-file form field used to be buffered whole, up to
+        # client_max_size (2 GiB). It is capped at max_form_field (64 KiB by
+        # default) and refused with 413 before the backend is called; a file
+        # part above that size is still accepted.
+        status, _, forms = await self._transcribe(
+            ("prompt", "p" * (64 * 1024)), file=b"\x00" * (256 * 1024))
+        self.assertEqual(status, 200)
+        self.assertEqual(forms[0]["prompt"], ["p" * (64 * 1024)])
+
+        status, data, forms = await self._transcribe(
+            ("prompt", "p" * (64 * 1024 + 1)))
+        self.assertEqual(status, 413)
+        self.assertEqual(data["error"]["type"], "invalid_request_error")
+        self.assertIn("'prompt' is too large", data["error"]["message"])
+        self.assertEqual(forms, [])
+
+        # A non-text field (kept as bytes), sent chunked, is capped too.
+        async def body():
+            yield (b'--xyz\r\nContent-Disposition: form-data; name="model"'
+                b'\r\n\r\nmywhisper\r\n--xyz\r\nContent-Disposition: '
+                b'form-data; name="prompt"\r\nContent-Type: '
+                b"application/octet-stream\r\n\r\n")
+            for _ in range(1024):
+                yield b"p" * 1024
+            yield b"\r\n--xyz--\r\n"
+        req = self.client.request("POST", "/v1/audio/transcriptions",
+            data=body(), headers={"Authorization": "Bearer mytoken",
+                "Content-Type": "multipart/form-data; boundary=xyz"})
+        async with req as res:
+            self.assertEqual(res.status, 413)
+        self.assertEqual(len(self.backend.app["transcription_forms"]), 1)
+
+        self.app["config"]["max_form_field"] = 16
+        status, _, forms = await self._transcribe(("prompt", "p" * 17))
+        self.assertEqual(status, 413)
+        self.assertEqual(forms, [])
+
+        self.assertListEqual(await self.get_events(), [
+            {"product": "mywhisper/none/transcription", "quantity": 12.5},
+        ])
+
+    async def test_too_many_form_fields_rejected(self):
+        # Run-3 #10: the number of parts is bounded too (max_form_fields,
+        # 100 by default, file parts included).
+        status, _, forms = await self._transcribe(
+            *(("x%d" % i, "v") for i in range(98)))
+        self.assertEqual(status, 200)
+        self.assertEqual(forms[0]["x97"], ["v"])
+
+        status, data, forms = await self._transcribe(
+            *(("x%d" % i, "v") for i in range(99)))
+        self.assertEqual(status, 413)
+        self.assertIn("Too many", data["error"]["message"])
+        self.assertEqual(forms, [])
+
+        self.app["config"]["max_form_fields"] = 2
+        status, _, forms = await self._transcribe(("x", "v"))
+        self.assertEqual(status, 413)
+        self.assertEqual(forms, [])
+
     async def test_unbillable_duration_fails_loud(self):
         # Missing, zero, negative, NaN and Infinity durations are all
         # unbillable -> 502 + no billing (never a corrupt or zero billing row).
@@ -1155,7 +1231,7 @@ class TestMalformedBody(LLMProxyAppTestCase):
             raise KeyError("bug")
 
         cases = [
-            ("post", "/v1/audio/transcriptions", b"--xyz--\r\n",
+            ("multipart", "/v1/audio/transcriptions", b"--xyz--\r\n",
                 "multipart/form-data; boundary=xyz"),
             ("json", "/v1/chat/completions", b"{}", "application/json"),
         ]
@@ -1224,7 +1300,8 @@ class TestConfigValidation(unittest.IsolatedAsyncioTestCase):
                     })
 
     def test_validate_rejects_invalid_body_limits(self):
-        for key in ("client_max_size", "max_json_body"):
+        for key in ("client_max_size", "max_json_body", "max_form_field",
+                "max_form_fields"):
             for value in (0, -1, "100", True):
                 with self.subTest(key=key, value=value):
                     with self.assertRaises(config.ConfigError):
