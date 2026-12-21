@@ -929,6 +929,12 @@ apply at once.
 The `llmproxy_auth_cache_hits_total` and `llmproxy_auth_cache_misses_total`
 counters show whether the cache is doing anything.
 
+Cache misses run before the key is known to be valid, so they are bounded:
+at most `auth_max_concurrent_lookups` (default 64, 0 = unlimited) database
+lookups run at once, and a request that finds no free slot within 2 seconds
+gets `503` with `Retry-After` instead of piling up connections. Concurrent
+misses for the same key share a single lookup.
+
 ## Completion logging
 
 If using SQLite see [llmproxy/schema.sql](llmproxy/schema.sql).

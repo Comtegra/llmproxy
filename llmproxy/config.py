@@ -56,11 +56,9 @@ def validate(cfg):
         if key in cfg and (type(cfg[key]) is not int or cfg[key] <= 0):
             raise ConfigError("%s must be a positive integer" % key)
 
-    if "auth_cache_ttl" in cfg:
-        value = cfg["auth_cache_ttl"]
-        if type(value) is not int or value < 0:
-            raise ConfigError(
-                "auth_cache_ttl must be a non-negative integer")
+    for key in ("auth_cache_ttl", "auth_max_concurrent_lookups"):
+        if key in cfg and (type(cfg[key]) is not int or cfg[key] < 0):
+            raise ConfigError("%s must be a non-negative integer" % key)
 
     if "provenance" in cfg:
         # Must be a table: `provenance = true` would otherwise only blow up at
