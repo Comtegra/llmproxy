@@ -151,7 +151,8 @@ SESSION_MODEL_PATHS = (("model",), ("input_audio_transcription", "model"),
 
 def _pin_model(data, model):
     """A client TEXT frame as the backend gets it: a session configuration
-    names only ``model``, the one the proxy routed and bills.
+    names only ``model``, the one the proxy routed and bills (in
+    ``session`` or, for a ``*session.update``, at the top level).
 
     The backend URL carries the routed model, but a session.update naming
     another one would reach the backend too (the HTTP endpoints overwrite
@@ -163,8 +164,16 @@ def _pin_model(data, model):
         evt = json.loads(data)
     except ValueError:
         return data
-    if not isinstance(evt, dict) or not isinstance(evt.get("session"), dict):
+    if not isinstance(evt, dict):
         return data
+    # vLLM also takes {"type": "session.update", "model": ...} with the
+    # model at the top level.
+    top = (isinstance(evt.get("type"), str)
+        and evt["type"].endswith("session.update") and "model" in evt)
+    if top:
+        evt["model"] = model
+    if not isinstance(evt.get("session"), dict):
+        return json.dumps(evt) if top else data
     for path in SESSION_MODEL_PATHS:
         node = evt["session"]
         for key in path[:-1]:

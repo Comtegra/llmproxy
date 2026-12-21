@@ -329,6 +329,9 @@ class TestRealtimeSession(RealtimeTestCase):
         await ws.send_str('{"type": "session.update", "session": '
             '{"model": "stt-costly"}, "session": {"model": "stt-costly"}}')
         await ws.receive()
+        # vLLM's shape: the model at the top level, no session object.
+        await ws.send_str('{"type": "session.update", "model": "stt-costly"}')
+        await ws.receive()
         await ws.send_str('{"type": "session.update"}')
         await ws.receive()
         await ws.close()
@@ -341,7 +344,9 @@ class TestRealtimeSession(RealtimeTestCase):
             ["model"], "stt-cheap")
         self.assertEqual(self.backend.app["ws_records"][0]["frames"][3],
             '{"type": "session.update", "session": {"model": "stt-cheap"}}')
-        self.assertEqual(sent[4], {"type": "session.update"})
+        self.assertEqual(sent[4], {"type": "session.update",
+            "model": "stt-cheap"})
+        self.assertEqual(sent[5], {"type": "session.update"})
 
     async def test_backend_auth_rejection_is_masked_as_1011(self):
         # A backend that rejects the proxy's token is a CONFIGURATION fault:
