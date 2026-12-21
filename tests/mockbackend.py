@@ -10,6 +10,17 @@ async def health(req):
     return aiohttp.web.Response()
 
 
+# Form and body fields the mock reads as test controls. File conversion
+# forwards only an allow-list of form fields (files.FORM_FIELDS); the test
+# base class adds these to it.
+CONTROL_FIELDS = frozenset({
+    "_chunked_nonstream", "_claim_raw", "_duration", "_echo", "_engine_raw",
+    "_fail", "_nested", "_no_claim", "_no_input", "_no_request_id",
+    "_no_text", "_no_usage", "_omit_duration", "_omit_page_count", "_pages",
+    "_poll_fail", "_polls", "_request_id_raw", "_stream_mode", "_terminal",
+    "_text", "_text_size", "_trigger_error", "_usage_absent", "_usage_raw"})
+
+
 async def chat(req):
     b = await req.json()
     req.app.setdefault("chat_bodies", []).append(b)

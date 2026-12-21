@@ -66,6 +66,12 @@ OCR_ENGINES = ("marker", "vision")
 # backend a value it might echo.
 _RESPONSE_ONLY_FIELDS = ("page_count", "vision_usage", "delivery_claimed")
 
+# The form fields a client may send (README: file conversion, vision OCR).
+# Anything else is a 400, not forwarded: the backend may honour an option
+# (use_llm, force_ocr, ...) that adds work the bill does not show.
+FORM_FIELDS = frozenset({"file", "model", "background", "output_format",
+    "ocr_engine", "read_images", "vision_model", "vision_prompt"})
+
 # What the client ordered: vision_model is None unless a vision model runs.
 Order = collections.namedtuple("Order",
     "background ocr_engine read_images vision_model")
@@ -188,14 +194,22 @@ def prepare_marker_body(f_req, body):
     """Validate upload fields and strip llmproxy-only form keys.
 
     Marker expects ``file`` (and optional ``output_format``); ``model`` is only
-    used by the proxy for backend selection / billing. Returns the client's
-    Order. ``background`` is always sent explicitly: the backend's own default
-    (MARKER_DATALAB_COMPAT_SYNC) may be async for other clients, and a sync
-    request must not inherit it.
+    used by the proxy for backend selection / billing. Only FORM_FIELDS are
+    accepted. Returns the client's Order. ``background`` is always sent
+    explicitly: the backend's own default (MARKER_DATALAB_COMPAT_SYNC) may be
+    async for other clients, and a sync request must not inherit it.
     """
     file_field = body.get("file")
     if not isinstance(file_field, aiohttp.web.FileField):
         raise aiohttp.web.HTTPUnprocessableEntity(text="file is required")
+
+    for key in _RESPONSE_ONLY_FIELDS:
+        body.popall(key, None)
+    unknown = sorted(set(body) - FORM_FIELDS)
+    if unknown:
+        raise errors.bad_request(f_req,
+            "Unrecognized request argument supplied: %s." % unknown[0],
+            param=unknown[0])
 
     value = body.pop("background", "false")
     background = _BOOL.get(value.lower()) \
@@ -203,9 +217,6 @@ def prepare_marker_body(f_req, body):
     if background is None:
         raise _bad_background(f_req)
     body["background"] = "true" if background else "false"
-
-    for key in _RESPONSE_ONLY_FIELDS:
-        body.popall(key, None)
 
     order = Order(background, *_ocr_order(f_req, body))
 
