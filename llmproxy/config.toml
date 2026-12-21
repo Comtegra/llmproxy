@@ -24,9 +24,10 @@ timeout_read = 60  # response timeout (global default sock_read; override per-ba
 #client_max_size = 2147483648
 
 # Maximum request body (bytes) for non-upload endpoints (chat/embeddings). Caps
-# JSON buffering so a huge body can't OOM the worker; multipart upload routes
-# (/v1/audio/transcriptions, /v1/files/convert) are exempt (bounded by
-# client_max_size). Default 32 MiB.
+# JSON buffering so a huge body can't OOM the worker; only multipart bodies on
+# the upload routes (/v1/audio/transcriptions, /v1/files/convert) are exempt
+# (bounded by client_max_size); a JSON body there gets this cap too.
+# Default 32 MiB.
 #max_json_body = 33554432
 
 # Seconds to cache a successful API-key lookup in memory. Without it every

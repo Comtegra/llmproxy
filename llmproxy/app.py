@@ -130,13 +130,18 @@ async def limit_request_body(req, handler):
     # (req._client_max_size is enforced during the read, so it also covers
     # chunked bodies with no Content-Length; aiohttp has no public per-route
     # limit), and reject early when the client declares an oversized body.
-    if req.path not in UPLOAD_PATHS:
+    # Only a multipart body on an upload route is exempt: the exemption
+    # follows the content type, not just the path, so a JSON body sent to an
+    # upload route gets the same cap as everywhere else instead of being read
+    # and parsed whole up to client_max_size (audit run-3 #15).
+    multipart = req.content_type == "multipart/form-data"
+    if not (multipart and req.path in UPLOAD_PATHS):
         # Only upload routes consume multipart. On the JSON text endpoints a
-        # multipart body would be parsed by aiohttp's post(): each non-file
-        # field is read WHOLE into memory before _client_max_size is checked, so
-        # it bypasses the byte-bounded read below and lets an authenticated
-        # client OOM the single worker. Reject it here, before any body is read.
-        if req.content_type == "multipart/form-data":
+        # multipart body would be parsed into memory field by field, bounded
+        # only by client_max_size, which bypasses the byte-bounded read below
+        # and lets an authenticated client OOM the single worker. Reject it
+        # here, before any body is read.
+        if multipart:
             raise aiohttp.web.HTTPUnsupportedMediaType(
                 text="multipart/form-data is not supported on this endpoint")
         limit = req.app["config"].get("max_json_body", JSON_BODY_LIMIT)
