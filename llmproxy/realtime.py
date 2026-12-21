@@ -143,12 +143,48 @@ class _KeyState:
             and datetime.datetime.now(datetime.UTC) >= self.expires_at)
 
 
-async def _forward_up(ws_client, ws_backend, key=None, idle_timeout=None):
-    """Client -> backend frames, verbatim.
+# Where a session configuration event (session.update,
+# transcription_session.update; beta and GA shapes) names a model.
+SESSION_MODEL_PATHS = (("model",), ("input_audio_transcription", "model"),
+    ("audio", "input", "transcription", "model"))
 
-    Ends with KEY_EXPIRED before forwarding a frame once the key has
-    expired, and with IDLE when the client sent nothing for
-    ``idle_timeout`` seconds (an idle session still holds a backend
+
+def _pin_model(data, model):
+    """A client TEXT frame as the backend gets it: a session configuration
+    names only ``model``, the one the proxy routed and bills.
+
+    The backend URL carries the routed model, but a session.update naming
+    another one would reach the backend too (the HTTP endpoints overwrite
+    ``model`` in the body likewise). Any JSON object with a ``session``
+    object is rewritten, whatever its ``type``: re-encoding it also drops
+    duplicate keys another parser might read differently. Other frames,
+    and frames that are not JSON, pass verbatim."""
+    try:
+        evt = json.loads(data)
+    except ValueError:
+        return data
+    if not isinstance(evt, dict) or not isinstance(evt.get("session"), dict):
+        return data
+    for path in SESSION_MODEL_PATHS:
+        node = evt["session"]
+        for key in path[:-1]:
+            node = node.get(key)
+            if not isinstance(node, dict):
+                break
+        else:
+            if path[-1] in node:
+                node[path[-1]] = model
+    return json.dumps(evt)
+
+
+async def _forward_up(ws_client, ws_backend, key=None, idle_timeout=None,
+        model=None):
+    """Client -> backend frames, verbatim but for the session model.
+
+    With ``model`` set, a session configuration in a TEXT frame is pinned
+    to it (_pin_model). Ends with KEY_EXPIRED before forwarding a frame
+    once the key has expired, and with IDLE when the client sent nothing
+    for ``idle_timeout`` seconds (an idle session still holds a backend
     connection)."""
     while True:
         try:
@@ -161,7 +197,8 @@ async def _forward_up(ws_client, ws_backend, key=None, idle_timeout=None):
         if key is not None and key.expired():
             return KEY_EXPIRED
         if msg.type == aiohttp.WSMsgType.TEXT:
-            await ws_backend.send_str(msg.data)
+            await ws_backend.send_str(msg.data if model is None
+                else _pin_model(msg.data, model))
         elif msg.type == aiohttp.WSMsgType.BINARY:
             await ws_backend.send_bytes(msg.data)
 
@@ -207,6 +244,11 @@ async def _forward_down(ws_backend, ws_client, on_completed):
                 pass
 
 
+def _backend_model(b_name, b_cfg):
+    """The model id the backend serves this session with."""
+    return b_cfg.get("model") or b_name
+
+
 def _map_close_code(code):
     """Backend close code -> (client close code, log level)."""
     if code in PASSTHROUGH_CLOSES:
@@ -223,7 +265,7 @@ async def _connect_backend(req, b_name, b_cfg):
     # /v1/realtime path it would speak directly. The model is rewritten to
     # the backend's real id when the config provides one.
     b_url = (yarl.URL(b_cfg["url"]) / "v1/realtime").with_query(
-        {"model": b_cfg.get("model") or b_name})
+        {"model": _backend_model(b_name, b_cfg)})
     b_start = time.monotonic()
     try:
         # aiohttp 3.10 deprecates ws_connect(ssl=None): pass the switch
@@ -360,7 +402,8 @@ async def _session(f_req, user, b_name, b_cfg):
         key = _KeyState(user)
         idle_timeout = b_cfg.get("idle_timeout", IDLE_TIMEOUT_DEFAULT)
         up = asyncio.create_task(
-            _forward_up(ws_client, ws_backend, key, idle_timeout))
+            _forward_up(ws_client, ws_backend, key, idle_timeout,
+                _backend_model(b_name, b_cfg)))
         down = asyncio.create_task(
             _forward_down(ws_backend, ws_client, on_completed))
         watch = asyncio.create_task(_watch_key(f_req, user, key))

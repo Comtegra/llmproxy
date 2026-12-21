@@ -307,6 +307,42 @@ class TestRealtimeSession(RealtimeTestCase):
         self.assertEqual(json.loads(rec["frames"][0])["type"],
             "input_audio_buffer.append")
 
+    async def test_session_update_cannot_pick_another_model(self):
+        # The proxy routes and bills the model in the backend URL; a
+        # session configuration naming another one is pinned to it.
+        self.app["config"]["backends"]["myrealtime"]["model"] = "stt-cheap"
+        frames = [
+            {"type": "session.update", "session": {"model": "stt-costly"}},
+            {"type": "transcription_session.update", "session": {
+                "input_audio_transcription": {"model": "stt-costly",
+                    "language": "pl"}}},
+            {"type": "session.update", "session": {"type": "transcription",
+                "audio": {"input": {"transcription": {
+                    "model": "stt-costly"}}}}},
+        ]
+        ws = await self.client.ws_connect("/v1/realtime", headers=self.AUTH)
+        for frame in frames:
+            await ws.send_str(json.dumps(frame))
+            await ws.receive()  # the echo
+        # Duplicate keys: the proxy reads the last "session", another parser
+        # could read the first; the backend gets one, pinned.
+        await ws.send_str('{"type": "session.update", "session": '
+            '{"model": "stt-costly"}, "session": {"model": "stt-costly"}}')
+        await ws.receive()
+        await ws.send_str('{"type": "session.update"}')
+        await ws.receive()
+        await ws.close()
+        sent = [json.loads(f) for f in
+            self.backend.app["ws_records"][0]["frames"]]
+        self.assertEqual(sent[0]["session"]["model"], "stt-cheap")
+        self.assertEqual(sent[1]["session"]["input_audio_transcription"],
+            {"model": "stt-cheap", "language": "pl"})
+        self.assertEqual(sent[2]["session"]["audio"]["input"]["transcription"]
+            ["model"], "stt-cheap")
+        self.assertEqual(self.backend.app["ws_records"][0]["frames"][3],
+            '{"type": "session.update", "session": {"model": "stt-cheap"}}')
+        self.assertEqual(sent[4], {"type": "session.update"})
+
     async def test_backend_auth_rejection_is_masked_as_1011(self):
         # A backend that rejects the proxy's token is a CONFIGURATION fault:
         # the client sees a generic 1011 and a CRITICAL names the backend,
