@@ -590,6 +590,31 @@ class TestChat(LLMProxyAppTestCase):
 
         self.assertListEqual(await self.get_events(), [])
 
+    async def test_oversized_json_body_on_upload_route_rejected(self):
+        # Run-3 #15: only multipart bodies are exempt from max_json_body on
+        # the upload routes. A JSON body there is capped like on any other
+        # route, whether it declares its length or is sent chunked.
+        big = json.dumps({"model": "mywhisper",
+            "x": "x" * (2 * 1024 * 1024)}).encode()
+
+        async def gen():
+            for i in range(0, len(big), 1024):
+                yield big[i:i + 1024]
+
+        for path in ("/v1/audio/transcriptions", "/v1/files/convert"):
+            for name, data in (("content-length", big), ("chunked", gen)):
+                with self.subTest(path=path, body=name):
+                    seen = len(self.backend.app["paths"])
+                    req = self.client.request("POST", path, data=(
+                            data() if callable(data) else data),
+                        headers={"Authorization": "Bearer mytoken",
+                            "Content-Type": "application/json"})
+                    async with req as res:
+                        self.assertEqual(res.status, 413)
+                    self.assertEqual(self.backend.app["paths"][seen:], [])
+
+        self.assertListEqual(await self.get_events(), [])
+
     async def test_oversized_chunked_body_rejected(self):
         # The cap must also hold for a chunked body (no Content-Length), which
         # would slip past a Content-Length-only check.
