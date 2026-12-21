@@ -26,6 +26,10 @@ DECISION_LIMITS = {"max_questions": 16, "max_branches": 64,
 FILES_LIMITS = ("max_polls_in_flight", "max_poll_response_bytes")
 FILES_OPTIONS = FILES_LIMITS + ("vision_models", "vision_engine")
 
+# [security] options: block_internal_urls (a boolean, default true) refuses
+# client URLs to internal hosts (urlguard.py).
+SECURITY_OPTIONS = ("block_internal_urls",)
+
 
 def _validate_rate_limit(rl, prefix=""):
     """Validate a ``[rate_limit]`` / ``[backends.X.rate_limit]`` block.
@@ -121,6 +125,16 @@ def validate(cfg):
         raise ConfigError("files.vision_engine must be a boolean")
     _validate_vision_models(files.get("vision_models", []),
         cfg.get("backends", {}))
+
+    security = cfg.get("security", {})
+    if type(security) is not dict:
+        raise ConfigError("security must be a table")
+    if set(security) - set(SECURITY_OPTIONS):
+        raise ConfigError("security contains unknown options: %s" %
+            ", ".join(sorted(set(security) - set(SECURITY_OPTIONS))))
+    if "block_internal_urls" in security \
+            and type(security["block_internal_urls"]) is not bool:
+        raise ConfigError("security.block_internal_urls must be a boolean")
 
     for name, meta in cfg.get("backends", {}).items():
         # Required: without it the proxy cannot tell which endpoints may reach

@@ -424,6 +424,17 @@ billed. Crawl status polls share the per-key `[files] max_polls_in_flight`
 limit with file conversion polls. `url` and `next` links in crawl responses
 point at `/v1/web/crawl/...`.
 
+The proxy refuses with `400` (`param` names the field) a `url`, `urls` entry
+or crawl `webhook` that Firecrawl would fetch from inside the cluster: any
+scheme but `http`/`https` (a URL without one is read as `http://`, as
+Firecrawl does), IP literals outside public unicast space (loopback, private,
+link-local, CGNAT, multicast, reserved; IPv4 also in decimal, octal and hex
+forms, IPv6 also IPv4-mapped) and internal names (`localhost`, names without
+a dot, `*.local`, `*.internal`, `*.svc`, `*.cluster.local`, ...). It does not
+resolve DNS, so a public name pointing at an internal address, a redirect and
+the links a crawl follows must be stopped by the Firecrawl pods' egress
+policy. `[security] block_internal_urls = false` turns the check off.
+
 The gateway decides what is billable: a page that was blocked, missing or
 failed (Firecrawl answers `success: true` with an error status) carries no
 `X-Billable-Pages`. It also answers `400` to a search without a `query` and to

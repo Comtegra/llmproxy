@@ -110,6 +110,15 @@ http_origin = "*"
 #vision_models = ["gemma-3-27b", "qwen2.5-vl-72b"]
 #vision_engine = false
 
+# URLs a client names that a backend then fetches (/v1/web url and crawl
+# webhook) must be http(s) to a public host: IP literals outside public
+# unicast space and internal names (localhost, names without a dot, *.local,
+# *.internal, *.svc, ...) get 400. The proxy does not resolve DNS: names that
+# resolve to internal addresses and redirects are for the backends' egress
+# policy. Not reloaded on SIGHUP.
+#[security]
+#block_internal_urls = true
+
 # EU AI Act Art. 50(2) provenance marking. Generative responses (chat,
 # completions, messages, responses, decisions) carry an
 # "X-AI-Generated: true" header; non-streaming ones additionally get a

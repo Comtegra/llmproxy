@@ -97,10 +97,45 @@ class TestWeb(LLMProxyAppTestCase):
 
     async def test_backend_client_error_is_forwarded_unbilled(self):
         self.backend.app["web_control"]["status"] = 400
-        status, data = await self.post("scrape", {"url": "nope"})
+        status, data = await self.post("scrape", {"url": "https://a.example"})
         self.assertEqual(status, 400)
         self.assertEqual(data["error"], "boom")
         self.assertListEqual(await self.get_events(), [])
+
+    async def test_internal_urls_never_reach_the_gateway(self):
+        cases = [
+            ("scrape", {"url": "http://169.254.169.254/latest/meta-data/"},
+                "url"),
+            ("scrape", {"url": "localhost:8080"}, "url"),
+            ("map", {"url": "http://0x7f.1/"}, "url"),
+            ("crawl", {"url": "https://api.default.svc.cluster.local"}, "url"),
+            ("crawl", {"url": "https://a.example",
+                "webhook": "http://10.0.0.1/hook"}, "webhook"),
+            ("crawl", {"url": "https://a.example",
+                "webhook": {"url": "http://[::ffff:127.0.0.1]/"}},
+                "webhook.url"),
+            ("scrape", {"url": "file:///etc/passwd"}, "url"),
+        ]
+        for op, body, param in cases:
+            with self.subTest(op=op, body=body):
+                status, data = await self.post(op, body)
+                self.assertEqual(status, 400)
+                self.assertEqual(data["error"]["type"],
+                    "invalid_request_error")
+                self.assertEqual(data["error"]["param"], param)
+        self.assertEqual(self.web_calls(), [])
+        self.assertListEqual(await self.get_events(), [])
+
+    async def test_public_urls_and_webhooks_pass(self):
+        status, _ = await self.post("crawl", {"url": "a.example/docs",
+            "webhook": {"url": "https://hooks.example/x"}})
+        self.assertEqual(status, 200)
+        self.assertEqual(self.web_calls()[-1][2]["url"], "a.example/docs")
+
+    async def test_internal_url_check_can_be_turned_off(self):
+        self.app["config"]["security"] = {"block_internal_urls": False}
+        status, _ = await self.post("scrape", {"url": "http://localhost/"})
+        self.assertEqual(status, 200)
 
     async def test_backend_server_error_is_502_unbilled(self):
         self.backend.app["web_control"]["status"] = 500
