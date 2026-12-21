@@ -20,7 +20,7 @@ import aiohttp
 import aiohttp.test_utils
 import prometheus_client
 
-from llmproxy import auth, config, provenance, proxy, ratelimit
+from llmproxy import auth, config, files, provenance, proxy, ratelimit
 from llmproxy import app as app_module
 from llmproxy.app import create_app, reload_config
 from llmproxy.db import get_db
@@ -37,6 +37,12 @@ class LLMProxyAppTestCase(aiohttp.test_utils.AioHTTPTestCase):
         # database, so it has to be dropped between cases or one test's key
         # lookup satisfies the next test's request.
         auth.flush_cache()
+
+        # The mock marker takes test controls as extra form fields.
+        patcher = mock.patch.object(files, "FORM_FIELDS",
+            files.FORM_FIELDS | mockbackend.CONTROL_FIELDS)
+        patcher.start()
+        self.addCleanup(patcher.stop)
 
         self.backend = aiohttp.test_utils.TestServer(mockbackend.create_app())
         await self.backend.start_server()

@@ -17,6 +17,7 @@ import aiohttp.test_utils
 from llmproxy import config, conversion_id, files, metrics
 from llmproxy.app import reload_config
 
+from . import mockbackend
 from .test_proxy import LLMProxyAppTestCase
 
 
@@ -216,6 +217,32 @@ class TestBackgroundConversion(ConversionTestCase):
                     "invalid_request_error")
                 self.assertEqual(self.backend_calls()[seen:], [])
         self.assertListEqual(await self.get_events(), [])
+
+    async def test_unknown_form_fields_are_400_before_backend(self):
+        # Only the documented fields reach the file-processor: an option it
+        # might honour (use_llm, force_ocr) could add work the bill misses.
+        for field in ("use_llm", "force_ocr", "page_range", "_pages"):
+            with self.subTest(field=field):
+                seen = len(self.backend_calls())
+                with mock.patch.object(files, "FORM_FIELDS",
+                        files.FORM_FIELDS - mockbackend.CONTROL_FIELDS):
+                    status, _, data = await self.submit(**{field: "true"})
+                self.assertEqual(status, 400)
+                self.assertEqual(data["error"]["param"], field)
+                self.assertEqual(data["error"]["type"],
+                    "invalid_request_error")
+                self.assertEqual(self.backend_calls()[seen:], [])
+        self.assertListEqual(await self.get_events(), [])
+
+    async def test_documented_form_fields_are_forwarded(self):
+        status, _, _ = await self.submit(background=None,
+            output_format="json", vision_prompt="Describe it.")
+        self.assertEqual(status, 200)
+        form = self.backend.app["marker_forms"][-1]
+        self.assertEqual(form["output_format"], "json")
+        self.assertEqual(form["vision_prompt"], "Describe it.")
+        self.assertEqual(set(form) - {"file"}, {"background", "output_format",
+            "vision_prompt", "ocr_engine", "read_images"})
 
     async def test_sync_sends_background_false_and_answers_unchanged(self):
         status, headers, data = await self.submit(background=None,

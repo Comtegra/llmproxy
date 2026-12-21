@@ -228,6 +228,11 @@ else:
     print("failed:", job["error"]["message"])
 ```
 
+Other form fields are refused with `400` (`param` names the field) and never
+reach the backend: `file`, `model`, `background`, `output_format` and the
+vision OCR fields `ocr_engine`, `read_images`, `vision_model` and
+`vision_prompt` are the only ones accepted.
+
 `GET /v1/files/convert/{id}` answers `200` with `status` `in_progress`
 (with `Retry-After`), `completed` (`output`, `output_format`, `page_count`,
 `images`; `provenance`, `ocr_engine` and `vision_usage` when the backend
