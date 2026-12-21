@@ -44,6 +44,18 @@ Each backend must define `type`, which decides the endpoints it is served on:
 | `web` | `/v1/web/scrape`, `/v1/web/search`, `/v1/web/map`, `/v1/web/crawl` (see [Web search and scraping](#web-search-and-scraping-v1web)) |
 | `speech` | `/v1/audio/speech` (see [Text to speech](#text-to-speech-v1audiospeech)) |
 
+### Rate limits and the backend pool
+
+`[rate_limit]` (global, per API key) and `[backends.<name>.rate_limit]`
+(per API key and model) set `rpm` and `concurrency`; `0` means unlimited, and
+a per-model value overrides the global one. All HTTP backend calls share one
+connection pool, so without any configured `concurrency` an API key may still
+have at most 32 HTTP requests in flight (further requests get 429): one key
+can no longer hold the whole pool and make everyone else's requests time out
+with 504. Set `concurrency` to change that, or `concurrency = 0` to turn the
+limit off. Realtime sessions have their own limits (see
+[Realtime transcription](#realtime-transcription-v1realtime)).
+
 ### Decision backends
 
 - `/v1/systemone`: native Basal format; types `noul`, `choice`, `score`,

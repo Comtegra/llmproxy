@@ -63,7 +63,9 @@ http_origin = "*"
 # Global defaults — applied when a backend has no per-model limit. 0 = unlimited
 # (exempt); absent/NULL = fall through to the next precedence level. A global
 # limit buckets per USER (so "rpm = 60" means 60 rpm per user across all
-# models, not one hard cap shared by everyone).
+# models, not one hard cap shared by everyone). Without any concurrency at
+# either level an API key may have 32 HTTP requests in flight (all HTTP
+# backends share one connection pool); concurrency = 0 turns that off.
 #[rate_limit]
 #rpm = 60
 #concurrency = 5
