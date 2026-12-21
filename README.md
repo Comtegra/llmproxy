@@ -513,7 +513,12 @@ directions and adds the gateway around them:
   `404` `model_not_found`, a model of another type `404`
   `model_not_supported` — both before any backend connection. The backend
   config's optional `model` overrides the model id sent to the backend
-  (the real model the deployment expects), like on chat backends.
+  (the real model the deployment expects), like on chat backends. A client
+  cannot pick another model in the session: in a client JSON frame with a
+  `session` object (`session.update`, `transcription_session.update`) the
+  proxy sets `session.model`, `session.input_audio_transcription.model` and
+  `session.audio.input.transcription.model`, where present, to that model
+  id. Other frames pass verbatim.
 * **Rate limits** — the usual `[backends.X.rate_limit]` semantics, scoped to
   the session: `rpm` bounds handshakes, `concurrency` bounds parallel
   sessions per user+model and is held for the whole session (including the
