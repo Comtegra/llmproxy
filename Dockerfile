@@ -15,8 +15,18 @@ RUN apk upgrade --no-cache && apk add --no-cache \
 	python3 \
 	sqlite
 
-# motor is not present in Alpine Linux package repositories
-RUN pip install --break-system-packages motor==3.5.0
+# motor is not present in Alpine Linux package repositories. Pinned by hash
+# (requirements-image.txt). --no-deps: its dependency pymongo is py3-mongo
+# above, and the build fails if that stops satisfying motor's requirement.
+COPY requirements-image.txt /tmp/
+RUN pip install --break-system-packages --no-cache-dir --require-hashes \
+		--no-deps --only-binary :all: -r /tmp/requirements-image.txt \
+	&& rm /tmp/requirements-image.txt \
+	&& python3 -c 'import importlib.metadata as m; \
+from pip._vendor.packaging.requirements import Requirement as R; \
+bad = [r for r in map(R, m.requires("motor")) if r.marker is None \
+	and m.version(r.name) not in r.specifier]; \
+assert not bad, bad'
 
 WORKDIR /root/llmproxy
 COPY scripts scripts
