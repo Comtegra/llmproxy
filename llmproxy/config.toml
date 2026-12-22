@@ -8,10 +8,21 @@ port = 8080
 # Backend timeouts
 timeout_connect = 5  # connection timeout
 timeout_read = 60  # response timeout (global default sock_read; override per-backend)
+# timeout_read also bounds each write of a streamed answer to the client: a
+# client that stops reading that long is disconnected.
 
 # Largest non-streaming backend reply the proxy buffers and parses, bytes
 # (default 256 MiB). Above it the client gets 502 and nothing is billed.
 #max_response_body = 268435456
+
+# Largest single event (up to its blank line) of a streamed backend reply,
+# bytes (default 16 MiB). Above it the stream is cut off, unbilled, and
+# counted as a backend error.
+#max_sse_event_bytes = 16777216
+
+# Connections to HTTP backends open at once, all backends together (one shared
+# pool). A request that waits for one longer than timeout_connect gets 504.
+#backend_max_connections = 100
 
 # Realtime (WebSocket) sessions open at once, all realtime backends together.
 # They have their own connection pool; a handshake over the limit gets 503.
@@ -19,15 +30,27 @@ timeout_read = 60  # response timeout (global default sock_read; override per-ba
 # ... and per API key (on top of any [rate_limit] concurrency); over it: 429.
 #realtime_max_sessions_per_key = 10
 
+# Requests to the open voice routes (/v1/audio/voices...) in flight at once,
+# all clients together; over it: 503 with Retry-After. 0 = no limit.
+#voices_max_in_flight = 16
+
 # Maximum accepted request body size in bytes. Default is 2 GiB so audio and
 # PDF uploads work; lower it if this proxy only serves text endpoints.
 #client_max_size = 2147483648
 
 # Maximum request body (bytes) for non-upload endpoints (chat/embeddings). Caps
-# JSON buffering so a huge body can't OOM the worker; multipart upload routes
-# (/v1/audio/transcriptions, /v1/files/convert) are exempt (bounded by
-# client_max_size). Default 32 MiB.
+# JSON buffering so a huge body can't OOM the worker; only multipart bodies on
+# the upload routes (/v1/audio/transcriptions, /v1/files/convert) are exempt
+# (bounded by client_max_size); a JSON body there gets this cap too.
+# Default 32 MiB.
 #max_json_body = 33554432
+
+# Multipart uploads: largest non-file form field (bytes), held in memory, and
+# most parts in one form (file parts included). Files are spooled to disk and
+# only bounded by client_max_size. Over either limit: 413.
+# Defaults 64 KiB and 100.
+#max_form_field = 65536
+#max_form_fields = 100
 
 # Seconds to cache a successful API-key lookup in memory. Without it every
 # request -- including one that is about to be rejected -- costs a database
@@ -39,6 +62,14 @@ timeout_read = 60  # response timeout (global default sock_read; override per-ba
 # SIGHUP flushes the cache, making a revocation take effect at once.
 #auth_cache_ttl = 5
 
+# Maximum API-key database lookups (auth cache misses) running at once. Lookups
+# happen before a key is known to be valid, so this bounds what a flood of
+# random keys can cost (on SQLite one connection and thread each). A request
+# that finds no free slot within 2 seconds gets 503 with Retry-After.
+# Concurrent misses for the same key share one lookup. Default 64; 0 = no cap.
+# Reloaded on SIGHUP.
+#auth_max_concurrent_lookups = 64
+
 # Allowed HTTP origins
 # This value will be sent in the Access-Control-Allow-Origin response header.
 http_origin = "*"
@@ -48,7 +79,9 @@ http_origin = "*"
 # Global defaults — applied when a backend has no per-model limit. 0 = unlimited
 # (exempt); absent/NULL = fall through to the next precedence level. A global
 # limit buckets per USER (so "rpm = 60" means 60 rpm per user across all
-# models, not one hard cap shared by everyone).
+# models, not one hard cap shared by everyone). Without any concurrency at
+# either level an API key may have 32 HTTP requests in flight (all HTTP
+# backends share one connection pool); concurrency = 0 turns that off.
 #[rate_limit]
 #rpm = 60
 #concurrency = 5
@@ -59,7 +92,10 @@ http_origin = "*"
 # on the backend after the 202, so only rpm bounds how many jobs a key queues.
 # Polls have a limit of their own: each API key may have at most
 # max_polls_in_flight polls in flight (more get 429), and a poll answer from
-# the backend larger than max_poll_response_bytes is a 502. Reloaded on SIGHUP.
+# the backend larger than max_poll_response_bytes is a 502. A completed
+# result that was already handed out can be fetched again only once per
+# redelivery_interval seconds (polls in between get 429 with Retry-After
+# without reaching the backend; 0 = no limit). Reloaded on SIGHUP.
 #
 # vision_models: the chat backends a file conversion may use for vision OCR
 # (form fields read_images=true / ocr_engine=vision, vision_model); the first
@@ -79,8 +115,20 @@ http_origin = "*"
 #[files]
 #max_polls_in_flight = 4
 #max_poll_response_bytes = 134217728  # 128 MiB (Markdown + base64 images)
+#redelivery_interval = 30
 #vision_models = ["gemma-3-27b", "qwen2.5-vl-72b"]
 #vision_engine = false
+
+# URLs a client names that a backend then fetches (/v1/web url and crawl
+# webhook; image_url, audio_url, video_url and similar media URLs on
+# /v1/chat/completions, /v1/messages and /v1/responses) must be http(s) to a
+# public host: IP literals outside public unicast space and internal names
+# (localhost, names without a dot, *.local, *.internal, *.svc, ...) get 400.
+# data: media URLs are allowed. The proxy does not resolve DNS: names that
+# resolve to internal addresses and redirects are for the backends' egress
+# policy. Not reloaded on SIGHUP.
+#[security]
+#block_internal_urls = true
 
 # EU AI Act Art. 50(2) provenance marking. Generative responses (chat,
 # completions, messages, responses, decisions) carry an

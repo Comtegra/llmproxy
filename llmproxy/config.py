@@ -24,7 +24,12 @@ DECISION_LIMITS = {"max_questions": 16, "max_branches": 64,
 # (positive integers; defaults live in files.py), vision_models and the
 # vision_engine switch (a boolean, default false).
 FILES_LIMITS = ("max_polls_in_flight", "max_poll_response_bytes")
-FILES_OPTIONS = FILES_LIMITS + ("vision_models", "vision_engine")
+FILES_OPTIONS = FILES_LIMITS + ("vision_models", "vision_engine",
+    "redelivery_interval")
+
+# [security] options: block_internal_urls (a boolean, default true) refuses
+# client URLs to internal hosts (urlguard.py).
+SECURITY_OPTIONS = ("block_internal_urls",)
 
 
 def _validate_rate_limit(rl, prefix=""):
@@ -46,21 +51,22 @@ def _validate_rate_limit(rl, prefix=""):
 
 def validate(cfg):
     _validate_budget_options(cfg.get("budget", {}), "budget", global_options=True)
-    for key in ("client_max_size", "max_json_body", "max_response_body"):
+    for key in ("client_max_size", "max_json_body", "max_response_body",
+            "max_form_field", "max_form_fields"):
         if key in cfg:
             value = cfg[key]
             if type(value) is not int or value <= 0:
                 raise ConfigError("%s must be a positive integer" % key)
 
-    for key in ("realtime_max_sessions", "realtime_max_sessions_per_key"):
+    for key in ("realtime_max_sessions", "realtime_max_sessions_per_key",
+            "backend_max_connections", "max_sse_event_bytes"):
         if key in cfg and (type(cfg[key]) is not int or cfg[key] <= 0):
             raise ConfigError("%s must be a positive integer" % key)
 
-    if "auth_cache_ttl" in cfg:
-        value = cfg["auth_cache_ttl"]
-        if type(value) is not int or value < 0:
-            raise ConfigError(
-                "auth_cache_ttl must be a non-negative integer")
+    for key in ("auth_cache_ttl", "auth_max_concurrent_lookups",
+            "voices_max_in_flight"):
+        if key in cfg and (type(cfg[key]) is not int or cfg[key] < 0):
+            raise ConfigError("%s must be a non-negative integer" % key)
 
     if "provenance" in cfg:
         # Must be a table: `provenance = true` would otherwise only blow up at
@@ -117,10 +123,25 @@ def validate(cfg):
     for key in FILES_LIMITS:
         if key in files and (type(files[key]) is not int or files[key] <= 0):
             raise ConfigError("files.%s must be a positive integer" % key)
+    if "redelivery_interval" in files and (
+            type(files["redelivery_interval"]) is not int
+            or files["redelivery_interval"] < 0):
+        raise ConfigError("files.redelivery_interval must be a non-negative "
+            "integer")
     if "vision_engine" in files and type(files["vision_engine"]) is not bool:
         raise ConfigError("files.vision_engine must be a boolean")
     _validate_vision_models(files.get("vision_models", []),
         cfg.get("backends", {}))
+
+    security = cfg.get("security", {})
+    if type(security) is not dict:
+        raise ConfigError("security must be a table")
+    if set(security) - set(SECURITY_OPTIONS):
+        raise ConfigError("security contains unknown options: %s" %
+            ", ".join(sorted(set(security) - set(SECURITY_OPTIONS))))
+    if "block_internal_urls" in security \
+            and type(security["block_internal_urls"]) is not bool:
+        raise ConfigError("security.block_internal_urls must be a boolean")
 
     for name, meta in cfg.get("backends", {}).items():
         # Required: without it the proxy cannot tell which endpoints may reach

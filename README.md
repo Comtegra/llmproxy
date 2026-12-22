@@ -44,6 +44,35 @@ Each backend must define `type`, which decides the endpoints it is served on:
 | `web` | `/v1/web/scrape`, `/v1/web/search`, `/v1/web/map`, `/v1/web/crawl` (see [Web search and scraping](#web-search-and-scraping-v1web)) |
 | `speech` | `/v1/audio/speech` (see [Text to speech](#text-to-speech-v1audiospeech)) |
 
+A multimodal chat backend downloads the media URLs a request names. On
+`/v1/chat/completions`, `/v1/messages` and `/v1/responses` the proxy refuses
+with `400` (`param` names the field) an `image_url`, `audio_url`,
+`video_url`, `file_url` or `server_url` (as a string or as `{"url": ...}`)
+and an Anthropic `{"type": "url", "url": ...}` source anywhere in
+`messages`, `input`, `tools` or `mcp_servers` unless it is a `data:` URL or
+an `http(s)` URL to a public host, by the same rules as the
+[web endpoints](#web-search-and-scraping-v1web). Names that resolve to
+internal addresses and redirects are for the backends' egress policy (for
+vLLM also `--allowed-media-domains`). `[security] block_internal_urls =
+false` turns the check off.
+
+### Rate limits and the backend pool
+
+`[rate_limit]` (global, per API key) and `[backends.<name>.rate_limit]`
+(per API key and model) set `rpm` and `concurrency`; `0` means unlimited, and
+a per-model value overrides the global one. All HTTP backend calls share one
+connection pool, so without any configured `concurrency` an API key may still
+have at most 32 HTTP requests in flight (further requests get 429): one key
+can no longer hold the whole pool and make everyone else's requests time out
+with 504. Set `concurrency` to change that, or `concurrency = 0` to turn the
+limit off. The pool size is `backend_max_connections` (top-level, default
+100). A client that stops reading a streamed answer (chat, messages and
+responses streams, speech audio) for `timeout_read` seconds loses the
+connection, so it cannot keep a pool connection either; a stream cut off
+this way is still billed for what the backend generated, like any client
+that disconnects mid-stream. Realtime sessions have their own limits (see
+[Realtime transcription](#realtime-transcription-v1realtime)).
+
 ### Decision backends
 
 - `/v1/systemone`: native Basal format; types `noul`, `choice`, `score`,
@@ -199,6 +228,11 @@ else:
     print("failed:", job["error"]["message"])
 ```
 
+Other form fields are refused with `400` (`param` names the field) and never
+reach the backend: `file`, `model`, `background`, `output_format` and the
+vision OCR fields `ocr_engine`, `read_images`, `vision_model` and
+`vision_prompt` are the only ones accepted.
+
 `GET /v1/files/convert/{id}` answers `200` with `status` `in_progress`
 (with `Retry-After`), `completed` (`output`, `output_format`, `page_count`,
 `images`; `provenance`, `ocr_engine` and `vision_usage` when the backend
@@ -226,10 +260,15 @@ sends them) or `failed` (`error`, not billed). `background` accepts
   the backend after the `202`: the number of jobs a key can queue is bounded
   by `rpm`. Polls have a limit of their own: each API key may
   have at most 4 polls in flight (more get `429` with `Retry-After`), and a
-  backend answer over 128 MiB is a `502`. Both are set in `[files]`
-  (`max_polls_in_flight`, `max_poll_response_bytes`) and reloaded on SIGHUP.
+  backend answer over 128 MiB is a `502`. A completed result that was
+  already handed out can be fetched again once per 30 seconds; a poll in
+  between gets `429` with `Retry-After` and does not reach the backend
+  (polls of unfinished jobs are not limited). These are set in `[files]`
+  (`max_polls_in_flight`, `max_poll_response_bytes`, `redelivery_interval`,
+  `0` turns the last off) and reloaded on SIGHUP.
   A client that stops reading a result for `timeout_read` loses the
-  connection (the result was billed; the next poll returns it unbilled).
+  connection (the result was billed; a poll after `Retry-After` returns it
+  unbilled).
 * **Upgrading:** the backend must support background conversions
   (file-processor with `background` and delivery claims). Deploy it before
   the proxy. With an older file-processor synchronous requests keep working
@@ -407,6 +446,21 @@ billed. Crawl status polls share the per-key `[files] max_polls_in_flight`
 limit with file conversion polls. `url` and `next` links in crawl responses
 point at `/v1/web/crawl/...`.
 
+The proxy refuses with `400` (`param` names the field) a `url`, `urls` entry
+or crawl `webhook` that Firecrawl would fetch from inside the cluster: any
+scheme but `http`/`https` (a URL without one is read as `http://`, as
+Firecrawl does), IP literals outside public unicast space (loopback, private,
+link-local, CGNAT, multicast, reserved; IPv4 also in decimal, octal and hex
+forms, IPv6 also IPv4-mapped) and internal names (`localhost`, names without
+a dot, `*.local`, `*.internal`, `*.svc`, `*.cluster.local`, ..., and any
+name whose last label is not a top-level domain of the public root zone, which
+covers Kubernetes short names such as `kubernetes.default` or
+`<service>.<namespace>`). The host is read after UTS 46 mapping, like URL
+parsers do, so invisible characters cannot hide an IP address. It does not
+resolve DNS, so a public name pointing at an internal address, a redirect and
+the links a crawl follows must be stopped by the Firecrawl pods' egress
+policy. `[security] block_internal_urls = false` turns the check off.
+
 The gateway decides what is billable: a page that was blocked, missing or
 failed (Firecrawl answers `success: true` with an error status) carries no
 `X-Billable-Pages`. It also answers `400` to a search without a `query` and to
@@ -442,6 +496,10 @@ The voice routes need no API key and are forwarded to the backend:
 
 `preview_url` is rewritten to the proxy's route. Samples are synthesized once
 and cached by the backend, so the open routes cost no GPU time per call.
+`format` must be `wav`, `flac` or `ogg` and `lang` a language code (`en`,
+`pt-BR`), otherwise the answer is `400`. At most `voices_max_in_flight`
+(top-level, default 16, `0` = no limit) voice requests are in flight at
+once, from all clients together; further ones get `503` with `Retry-After`.
 
 ```toml
 [backends.supertonic]
@@ -473,7 +531,12 @@ directions and adds the gateway around them:
   `404` `model_not_found`, a model of another type `404`
   `model_not_supported` — both before any backend connection. The backend
   config's optional `model` overrides the model id sent to the backend
-  (the real model the deployment expects), like on chat backends.
+  (the real model the deployment expects), like on chat backends. A client
+  cannot pick another model in the session: in a client JSON frame with a
+  `session` object (`session.update`, `transcription_session.update`) the
+  proxy sets `session.model`, `session.input_audio_transcription.model` and
+  `session.audio.input.transcription.model`, where present, to that model
+  id. Other frames pass verbatim.
 * **Rate limits** — the usual `[backends.X.rate_limit]` semantics, scoped to
   the session: `rpm` bounds handshakes, `concurrency` bounds parallel
   sessions per user+model and is held for the whole session (including the
@@ -913,6 +976,11 @@ When a user attempts to authenticate, the following query is performed to the
 `TOKEN-HASH` is replaced with the SHA256 hash of the bearer token.
 
 The documents are required to have an additional field: `user_id`.
+The key is accepted only if `cgc.rest_users` has a document with that `_id`
+whose `disabled` field is not `true` (a disabled platform account loses LLM
+access even though its keys are not expired) and which has a non-empty
+`namespace`. A key whose account is missing either is rejected with 401 and a
+warning in the log.
 
 ### Authentication cache
 
@@ -928,6 +996,12 @@ apply at once.
 
 The `llmproxy_auth_cache_hits_total` and `llmproxy_auth_cache_misses_total`
 counters show whether the cache is doing anything.
+
+Cache misses run before the key is known to be valid, so they are bounded:
+at most `auth_max_concurrent_lookups` (default 64, 0 = unlimited) database
+lookups run at once, and a request that finds no free slot within 2 seconds
+gets `503` with `Retry-After` instead of piling up connections. Concurrent
+misses for the same key share a single lookup.
 
 ## Completion logging
 

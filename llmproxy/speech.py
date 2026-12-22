@@ -5,9 +5,13 @@ nothing and let documentation list the voices and play their samples).
 Billed per character of the client's ``input`` as one ONEOFF event
 ``{backend}/{device}/speak``, recorded once the backend answers 200: the
 backend sends its headers only after the whole synthesis, so the work is done
-by then and a client that stops reading the audio is still billed.
+by then and a client that stops reading the audio is still billed. Each
+write to the client must finish within ``timeout_read``, else the connection
+is dropped (streaming.write_in_time), so such a client cannot keep the
+backend connection and its slot.
 """
 import json
+import re
 
 import aiohttp.web
 import yarl
@@ -23,6 +27,13 @@ MAX_VOICES_BYTES = 8 * 1024 * 1024
 FRONT_VOICES = "/v1/audio/voices"
 BACKEND_VOICES = "/v1/voices"
 PREVIEW_QUERY = ("lang", "format")
+# A language tag (en, pl, pt-BR): what a sample is cached under, so an open
+# route cannot make the backend synthesize one per arbitrary string.
+PREVIEW_LANG = re.compile(r"[A-Za-z]{2,3}(-[A-Za-z0-9]{2,8})?")
+# Voice requests in flight at once, all clients together (top-level option
+# voices_max_in_flight, 0: no limit). The routes are open and each buffers
+# up to MAX_VOICES_BYTES.
+MAX_VOICES_IN_FLIGHT_DEFAULT = 16
 
 
 def default_backend(app):
@@ -77,11 +88,28 @@ async def speech(f_req):
             **provenance.headers(app["config"]),
         })
         streaming.set_prepared_headers(f_req, f_res)
-        await f_res.prepare(f_req)
-        async for chunk in b_res.content.iter_chunked(CHUNK_BYTES):
-            await f_res.write(chunk)
-        await f_res.write_eof()
+        # Billed already: the audio is synthesized before the 200.
+        if await _write(f_req, f_res.prepare(f_req)):
+            async for chunk in b_res.content.iter_chunked(CHUNK_BYTES):
+                if not await _write(f_req, f_res.write(chunk)):
+                    break
+            else:
+                await _write(f_req, f_res.write_eof())
         return f_res
+
+
+async def _write(f_req, aw):
+    """Write to the client; False once it is gone or stopped reading.
+
+    Only around the writes: a backend error while reading the audio is an
+    OSError too and must keep its own handling (proxy.backend_errors).
+    """
+    try:
+        await streaming.write_in_time(f_req, aw)
+    except OSError as e:
+        f_req.app.logger.info("Client disconnected: %s", e)
+        return False
+    return True
 
 
 def front_voice(voice):
@@ -106,6 +134,29 @@ async def voices(f_req):
     b_cfg = app["config"]["backends"][b_name]
     path = BACKEND_VOICES + f_req.path[len(FRONT_VOICES):]
     query = {k: f_req.query[k] for k in PREVIEW_QUERY if k in f_req.query}
+    if "format" in query and query["format"] not in FORMATS:
+        raise errors.bad_request(f_req, "Unsupported format %r; use one of: "
+            "%s." % (query["format"], ", ".join(FORMATS)), param="format")
+    if "lang" in query and not PREVIEW_LANG.fullmatch(query["lang"]):
+        raise errors.bad_request(f_req,
+            "'lang' must be a language code such as 'en'.", param="lang")
+
+    limit = app["config"].get("voices_max_in_flight",
+        MAX_VOICES_IN_FLIGHT_DEFAULT)
+    if limit and app.get("voices_in_flight", 0) >= limit:
+        raise errors.json_error(f_req, aiohttp.web.HTTPServiceUnavailable,
+            "Too many voice requests in progress, try again later.",
+            openai_type="server_error", anthropic_type="overloaded_error",
+            headers={"Retry-After": "1"})
+    app["voices_in_flight"] = app.get("voices_in_flight", 0) + 1
+    try:
+        return await _voices(f_req, b_name, b_cfg, path, query)
+    finally:
+        app["voices_in_flight"] -= 1
+
+
+async def _voices(f_req, b_name, b_cfg, path, query):
+    app = f_req.app
     b_url = (yarl.URL(b_cfg["url"]) / path.lstrip("/")).with_query(query)
     ssl = None if b_cfg.get("verify_ssl", True) else False
     timeout = aiohttp.ClientTimeout(connect=app["config"]["timeout_connect"],

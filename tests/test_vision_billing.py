@@ -800,6 +800,9 @@ class TestVisionDelivery(VisionTestCase):
 
     async def test_refusal_log_line_is_bounded(self):
         huge = "m" * 1024 ** 2
+        # The mock backend echoes these test-only form fields back, so they
+        # must get past the proxy's cap on non-file form fields.
+        self.app["config"]["max_form_field"] = 4 * 1024 ** 2
         for fields in ({"ocr_engine": "vision",
                     "_usage_raw": json.dumps(usage(model=huge))},
                 {"ocr_engine": "vision", "_engine_raw": json.dumps(huge)}):

@@ -104,9 +104,10 @@ class TestStreamThroughPrepareDisconnect(unittest.IsolatedAsyncioTestCase):
                 self._d = data
                 self._i = 0
 
-            async def read(self, n):
-                chunk = self._d[self._i:self._i + n]
-                self._i += n
+            async def readany(self):
+                # Network-sized pieces that do not line up with the events.
+                chunk = self._d[self._i:self._i + 7]
+                self._i += 7
                 return chunk
 
         class FakeBackendResp:
@@ -117,7 +118,7 @@ class TestStreamThroughPrepareDisconnect(unittest.IsolatedAsyncioTestCase):
             logger = _logging.getLogger("test")
 
             def __getitem__(self, key):
-                return {}
+                return {"timeout_read": 5}
 
         class FakeReq:
             app = FakeApp()
@@ -147,6 +148,19 @@ class TestChatStreamUsage(unittest.TestCase):
             b'data: {"choices":[],"usage":'
             b'{"prompt_tokens":3,"completion_tokens":5}}\n\n',
             b"data: [DONE]\n\n",
+        ]:
+            acc(c)
+        self.assertEqual(acc.usage(),
+            {"prompt_tokens": 3, "completion_tokens": 5})
+
+    def test_usage_read_from_crlf_stream(self):
+        # A backend framing events with CRLF: [DONE] must not become the
+        # "last" chunk.
+        acc = _ChatStreamUsage()
+        for c in [
+            b'data: {"choices":[],"usage":'
+            b'{"prompt_tokens":3,"completion_tokens":5}}\r\n\r\n',
+            b"data: [DONE]\r\n\r\n",
         ]:
             acc(c)
         self.assertEqual(acc.usage(),

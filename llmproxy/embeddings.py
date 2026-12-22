@@ -1,9 +1,6 @@
-import decimal
-import json
-
 import aiohttp
 
-from . import auth, billing, metrics, proxy
+from . import auth, billing, metrics, proxy, urlguard
 
 
 # Frontend related variables are prefixed with f_.
@@ -13,19 +10,21 @@ async def embeddings(f_req):
 
     user = await auth.require_auth(f_req)
 
-    async with proxy.request(f_req, user=user,
-            backend_type="embedding") as (b_res, b_name, b_cfg):
+    # Multimodal embedding models (vLLM) take chat-style `messages` with
+    # image URLs, which the backend downloads: same check as chat.
+    async with proxy.request(f_req, urlguard.media_transform(f_req),
+            user=user, backend_type="embedding") as (b_res, b_name, b_cfg):
         app.logger.debug("Backend request completed")
 
         await proxy.check_response(app, b_name, b_res,
             request_id=f_req["request_id"])
 
         body = await proxy.read_body(f_req, b_name, b_res)
-        data = json.loads(body, parse_float=decimal.Decimal)
+        # Forwarded as the backend sent it: only usage is read.
+        usage = proxy.reply_usage(body)
         f_hdrs = {"Content-Type":
             b_res.headers.get("Content-Type", "application/octet-stream")}
         f_res = aiohttp.web.Response(body=body, headers=f_hdrs)
-        usage = data["usage"]
 
         await billing.record(f_req, user, {
             "%s/%s/embedding" % (b_name, b_cfg["device"]):

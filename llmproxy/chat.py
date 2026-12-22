@@ -7,7 +7,7 @@ import aiohttp.web
 
 from . import (
     auth, billing, budget, decision_adapters, decision_openai, errors,
-    metrics, provenance, proxy, streaming,
+    metrics, provenance, proxy, streaming, urlguard,
 )
 
 
@@ -22,7 +22,8 @@ class _ChatStreamUsage:
         self._last = b""
 
     def __call__(self, chunk):
-        if chunk != b"data: [DONE]\n\n":
+        # strip(): a backend may frame events with CRLF.
+        if chunk.strip() != b"data: [DONE]":
             self._last = chunk
 
     def usage(self):
@@ -59,7 +60,8 @@ async def _chat(f_req):
 
     user = await auth.require_auth(f_req)
     async with proxy.request(f_req, user=user, backend_type="chat",
-            body_transform=force_include_usage) as (b_res, b_name, b_cfg):
+            body_transform=urlguard.media_transform(f_req,
+                force_include_usage)) as (b_res, b_name, b_cfg):
         app.logger.debug("Backend request completed")
 
         await proxy.check_response(app, b_name, b_res,
@@ -75,7 +77,7 @@ async def _chat(f_req):
             usage = usage_acc.usage()
         else:
             body = await proxy.read_body(f_req, b_name, b_res)
-            data = json.loads(body, parse_float=decimal.Decimal)
+            data = proxy.parse_reply(body)
             f_hdrs = {"Content-Type":
                 b_res.headers.get("Content-Type", "application/octet-stream")}
             body, p_hdrs = budget.mark(f_req, body, data, b_name)

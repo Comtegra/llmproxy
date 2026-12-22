@@ -21,6 +21,10 @@ from .db import DatabaseError, shutdown_all
 
 # Multipart upload routes: exempt from the JSON body cap and allowed to send
 # multipart/form-data (other routes reject multipart with 415 to avoid OOM).
+# Connections of the shared HTTP backend pool (option backend_max_connections),
+# aiohttp's own default.
+BACKEND_MAX_CONNECTIONS_DEFAULT = 100
+
 UPLOAD_PATHS = frozenset({
     "/v1/audio/transcriptions",
     "/v1/files/convert",
@@ -130,13 +134,18 @@ async def limit_request_body(req, handler):
     # (req._client_max_size is enforced during the read, so it also covers
     # chunked bodies with no Content-Length; aiohttp has no public per-route
     # limit), and reject early when the client declares an oversized body.
-    if req.path not in UPLOAD_PATHS:
+    # Only a multipart body on an upload route is exempt: the exemption
+    # follows the content type, not just the path, so a JSON body sent to an
+    # upload route gets the same cap as everywhere else instead of being read
+    # and parsed whole up to client_max_size (audit run-3 #15).
+    multipart = req.content_type == "multipart/form-data"
+    if not (multipart and req.path in UPLOAD_PATHS):
         # Only upload routes consume multipart. On the JSON text endpoints a
-        # multipart body would be parsed by aiohttp's post(): each non-file
-        # field is read WHOLE into memory before _client_max_size is checked, so
-        # it bypasses the byte-bounded read below and lets an authenticated
-        # client OOM the single worker. Reject it here, before any body is read.
-        if req.content_type == "multipart/form-data":
+        # multipart body would be parsed into memory field by field, bounded
+        # only by client_max_size, which bypasses the byte-bounded read below
+        # and lets an authenticated client OOM the single worker. Reject it
+        # here, before any body is read.
+        if multipart:
             raise aiohttp.web.HTTPUnsupportedMediaType(
                 text="multipart/form-data is not supported on this endpoint")
         limit = req.app["config"].get("max_json_body", JSON_BODY_LIMIT)
@@ -175,7 +184,7 @@ def reload_config(app):
         return
 
     # Only backends, rate limits (and the file-conversion poll limits),
-    # provenance, budgets and auth cache settings are reloaded
+    # provenance, budgets and auth cache/lookup settings are reloaded
     app["config"]["backends"] = cfg.get("backends", {})
     app["config"]["rate_limit"] = cfg.get("rate_limit", {})
     app["config"]["files"] = cfg.get("files", {})
@@ -183,6 +192,8 @@ def reload_config(app):
     app["config"]["budget"] = cfg.get("budget", {})
     app["config"]["auth_cache_ttl"] = cfg.get("auth_cache_ttl",
         auth.DEFAULT_CACHE_TTL)
+    app["config"]["auth_max_concurrent_lookups"] = cfg.get(
+        "auth_max_concurrent_lookups", auth.DEFAULT_MAX_LOOKUPS)
 
     # auth_cache_ttl bounds how long a REVOKED key keeps working. Flushing here
     # makes SIGHUP the operator's instant-revocation lever, so a revocation
@@ -317,7 +328,9 @@ async def create_app(cfg):
     # One session for all HTTP backends. A DummyCookieJar: a Set-Cookie from
     # one backend response must never ride along on another client's request.
     app["client"] = aiohttp.ClientSession(timeout=timeout,
-        cookie_jar=aiohttp.DummyCookieJar())
+        cookie_jar=aiohttp.DummyCookieJar(),
+        connector=aiohttp.TCPConnector(limit=cfg.get(
+            "backend_max_connections", BACKEND_MAX_CONNECTIONS_DEFAULT)))
     # Realtime WebSockets get their own pool (LP-11): a session holds its
     # connection for as long as the client keeps the socket, and idle
     # sessions of one key used to exhaust the shared 100-connection pool so

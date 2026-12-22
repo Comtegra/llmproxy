@@ -1,5 +1,6 @@
 import asyncio
 import contextlib
+import decimal
 import gc
 import hashlib
 import importlib
@@ -19,7 +20,7 @@ import aiohttp
 import aiohttp.test_utils
 import prometheus_client
 
-from llmproxy import auth, config, ratelimit
+from llmproxy import auth, config, files, provenance, proxy, ratelimit
 from llmproxy import app as app_module
 from llmproxy.app import create_app, reload_config
 from llmproxy.db import get_db
@@ -36,6 +37,18 @@ class LLMProxyAppTestCase(aiohttp.test_utils.AioHTTPTestCase):
         # database, so it has to be dropped between cases or one test's key
         # lookup satisfies the next test's request.
         auth.flush_cache()
+
+        # The mock marker takes test controls as extra form fields.
+        patcher = mock.patch.object(files, "FORM_FIELDS",
+            files.FORM_FIELDS | mockbackend.CONTROL_FIELDS)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        # Most conversion tests poll a delivered result again; the cooldown
+        # has tests of its own. Its state is process-global.
+        patcher = mock.patch.object(files, "DEFAULT_REDELIVERY_INTERVAL", 0)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        files._delivered.clear()
 
         self.backend = aiohttp.test_utils.TestServer(mockbackend.create_app())
         await self.backend.start_server()
@@ -139,6 +152,34 @@ class LLMProxyAppTestCase(aiohttp.test_utils.AioHTTPTestCase):
             "VALUES (?, ?, 'LLM', ?)", (id_, secret, comment))
         await db.db.commit()
         await db.close()
+
+    async def stalled_client(self, path, body):
+        """Send a POST from a raw socket that then never reads the answer;
+        return (reader, writer)."""
+        raw = json.dumps(body).encode()
+        reader, writer = await asyncio.open_connection(self.server.host,
+            self.server.port)
+        writer.write(("POST %s HTTP/1.1\r\nHost: test\r\n"
+            "Authorization: Bearer mytoken\r\n"
+            "Content-Type: application/json\r\nContent-Length: %d\r\n\r\n"
+            % (path, len(raw))).encode() + raw)
+        await writer.drain()
+        return reader, writer
+
+    async def assert_cut_off(self, reader):
+        """The proxy drops a client that stopped reading (timeout_read, 1 s
+        in tests) and frees its concurrency slot."""
+        with self.assertLogs(self.app.logger, level="WARNING") as logs:
+            for held in (True, False):
+                for _ in range(800):
+                    if bool(ratelimit._concurrency) == held:
+                        break
+                    await asyncio.sleep(0.01)
+                self.assertEqual(bool(ratelimit._concurrency), held)
+        self.assertIn("stopped reading", "\n".join(logs.output))
+        # The connection is gone, though this client never closed it.
+        await asyncio.wait_for(reader.read(), 5)
+        self.assertTrue(reader.at_eof())
 
     async def get_events(self, expect=None, timeout=5.0):
         """Read the billed events.
@@ -345,6 +386,25 @@ class TestChat(LLMProxyAppTestCase):
             self.assertEqual(res.status, 504)
             self.assertIn("X-Request-ID", res.headers)
 
+        self.assertListEqual(await self.get_events(), [])
+
+    async def test_oversized_stream_event_cuts_the_stream(self):
+        # Run-3 #12 / RE-04: one SSE event is read whole, so it has a cap
+        # (max_sse_event_bytes). Over it the stream is cut off -- the
+        # headers are out, so no error status can follow -- and, like a
+        # backend that dies mid-stream, it is not billed.
+        self.app["config"]["max_sse_event_bytes"] = 2 ** 20
+        body = {"model": "mymodel", "stream": True,
+            "_stream_mode": "huge_event",
+            "messages": [{"role": "user", "content": "hi"}]}
+        with self.assertLogs(self.app.logger, level="ERROR") as logs:
+            async with self.client.post("/v1/chat/completions", json=body,
+                    headers={"Authorization": "Bearer mytoken"}) as res:
+                self.assertEqual(res.status, 200)
+                with self.assertRaises(aiohttp.ClientPayloadError):
+                    await res.read()
+        self.assertIn("SSE event larger than 1048576 bytes",
+            "\n".join(logs.output))
         self.assertListEqual(await self.get_events(), [])
 
     async def test_streaming_response_includes_request_id(self):
@@ -556,6 +616,82 @@ class TestChat(LLMProxyAppTestCase):
             {"product": "mywhisper/none/transcription", "quantity": 12.5},
         ])
 
+    async def _transcribe(self, *fields, file=b"RIFFfake"):
+        form = aiohttp.FormData()
+        form.add_field("model", "mywhisper")
+        for name, value in fields:
+            form.add_field(name, value)
+        form.add_field("file", file, filename="a.wav",
+            content_type="audio/wav")
+        seen = len(self.backend.app["transcription_forms"])
+        req = self.client.request("POST", "/v1/audio/transcriptions",
+            headers={"Authorization": "Bearer mytoken"}, data=form)
+        async with req as res:
+            data = await res.json()
+            return (res.status, data,
+                self.backend.app["transcription_forms"][seen:])
+
+    async def test_large_form_field_rejected(self):
+        # Run-3 #10: a non-file form field used to be buffered whole, up to
+        # client_max_size (2 GiB). It is capped at max_form_field (64 KiB by
+        # default) and refused with 413 before the backend is called; a file
+        # part above that size is still accepted.
+        status, _, forms = await self._transcribe(
+            ("prompt", "p" * (64 * 1024)), file=b"\x00" * (256 * 1024))
+        self.assertEqual(status, 200)
+        self.assertEqual(forms[0]["prompt"], ["p" * (64 * 1024)])
+
+        status, data, forms = await self._transcribe(
+            ("prompt", "p" * (64 * 1024 + 1)))
+        self.assertEqual(status, 413)
+        self.assertEqual(data["error"]["type"], "invalid_request_error")
+        self.assertIn("'prompt' is too large", data["error"]["message"])
+        self.assertEqual(forms, [])
+
+        # A non-text field (kept as bytes), sent chunked, is capped too.
+        async def body():
+            yield (b'--xyz\r\nContent-Disposition: form-data; name="model"'
+                b'\r\n\r\nmywhisper\r\n--xyz\r\nContent-Disposition: '
+                b'form-data; name="prompt"\r\nContent-Type: '
+                b"application/octet-stream\r\n\r\n")
+            for _ in range(1024):
+                yield b"p" * 1024
+            yield b"\r\n--xyz--\r\n"
+        req = self.client.request("POST", "/v1/audio/transcriptions",
+            data=body(), headers={"Authorization": "Bearer mytoken",
+                "Content-Type": "multipart/form-data; boundary=xyz"})
+        async with req as res:
+            self.assertEqual(res.status, 413)
+        self.assertEqual(len(self.backend.app["transcription_forms"]), 1)
+
+        self.app["config"]["max_form_field"] = 16
+        status, _, forms = await self._transcribe(("prompt", "p" * 17))
+        self.assertEqual(status, 413)
+        self.assertEqual(forms, [])
+
+        self.assertListEqual(await self.get_events(), [
+            {"product": "mywhisper/none/transcription", "quantity": 12.5},
+        ])
+
+    async def test_too_many_form_fields_rejected(self):
+        # Run-3 #10: the number of parts is bounded too (max_form_fields,
+        # 100 by default, file parts included).
+        status, _, forms = await self._transcribe(
+            *(("x%d" % i, "v") for i in range(98)))
+        self.assertEqual(status, 200)
+        self.assertEqual(forms[0]["x97"], ["v"])
+
+        status, data, forms = await self._transcribe(
+            *(("x%d" % i, "v") for i in range(99)))
+        self.assertEqual(status, 413)
+        self.assertIn("Too many", data["error"]["message"])
+        self.assertEqual(forms, [])
+
+        self.app["config"]["max_form_fields"] = 2
+        status, _, forms = await self._transcribe(("x", "v"))
+        self.assertEqual(status, 413)
+        self.assertEqual(forms, [])
+
     async def test_unbillable_duration_fails_loud(self):
         # Missing, zero, negative, NaN and Infinity durations are all
         # unbillable -> 502 + no billing (never a corrupt or zero billing row).
@@ -587,6 +723,31 @@ class TestChat(LLMProxyAppTestCase):
 
         async with req as res:
             self.assertEqual(res.status, 413)
+
+        self.assertListEqual(await self.get_events(), [])
+
+    async def test_oversized_json_body_on_upload_route_rejected(self):
+        # Run-3 #15: only multipart bodies are exempt from max_json_body on
+        # the upload routes. A JSON body there is capped like on any other
+        # route, whether it declares its length or is sent chunked.
+        big = json.dumps({"model": "mywhisper",
+            "x": "x" * (2 * 1024 * 1024)}).encode()
+
+        async def gen():
+            for i in range(0, len(big), 1024):
+                yield big[i:i + 1024]
+
+        for path in ("/v1/audio/transcriptions", "/v1/files/convert"):
+            for name, data in (("content-length", big), ("chunked", gen)):
+                with self.subTest(path=path, body=name):
+                    seen = len(self.backend.app["paths"])
+                    req = self.client.request("POST", path, data=(
+                            data() if callable(data) else data),
+                        headers={"Authorization": "Bearer mytoken",
+                            "Content-Type": "application/json"})
+                    async with req as res:
+                        self.assertEqual(res.status, 413)
+                    self.assertEqual(self.backend.app["paths"][seen:], [])
 
         self.assertListEqual(await self.get_events(), [])
 
@@ -1130,7 +1291,7 @@ class TestMalformedBody(LLMProxyAppTestCase):
             raise KeyError("bug")
 
         cases = [
-            ("post", "/v1/audio/transcriptions", b"--xyz--\r\n",
+            ("multipart", "/v1/audio/transcriptions", b"--xyz--\r\n",
                 "multipart/form-data; boundary=xyz"),
             ("json", "/v1/chat/completions", b"{}", "application/json"),
         ]
@@ -1199,7 +1360,8 @@ class TestConfigValidation(unittest.IsolatedAsyncioTestCase):
                     })
 
     def test_validate_rejects_invalid_body_limits(self):
-        for key in ("client_max_size", "max_json_body"):
+        for key in ("client_max_size", "max_json_body", "max_form_field",
+                "max_form_fields"):
             for value in (0, -1, "100", True):
                 with self.subTest(key=key, value=value):
                     with self.assertRaises(config.ConfigError):
@@ -1299,6 +1461,21 @@ class TestConfigValidation(unittest.IsolatedAsyncioTestCase):
             config.load = old_load
 
         self.assertEqual(app["config"]["provenance"], {"enabled": False})
+
+    def test_reload_config_updates_auth_lookup_cap(self):
+        app = aiohttp.web.Application()
+        app["config"] = {"_path": "dummy.toml", "backends": {},
+            "auth_max_concurrent_lookups": 64}
+
+        old_load = config.load
+        config.load = lambda path: {"backends": {},
+            "auth_max_concurrent_lookups": 4}
+        try:
+            reload_config(app)
+        finally:
+            config.load = old_load
+
+        self.assertEqual(app["config"]["auth_max_concurrent_lookups"], 4)
 
 
 def _parse_metrics(text):
@@ -1675,6 +1852,102 @@ class TestResponseBodyCap(LLMProxyAppTestCase):
             with self.subTest(bad=bad), self.assertRaises(config.ConfigError):
                 config.validate({"max_response_body": bad})
 
+    async def test_embeddings_reply_is_not_parsed_whole(self):
+        # Run-3 #8: an embeddings reply is forwarded as-is; only its trailing
+        # usage is decoded, the vectors are never turned into objects.
+        with mock.patch.object(proxy, "parse_reply",
+                side_effect=AssertionError("parsed whole")):
+            async with self.client.post("/v1/embeddings", headers=self.AUTH,
+                    json={"model": "myembedding", "input": "x"}) as res:
+                self.assertEqual(res.status, 200)
+                data = await res.json()
+        self.assertEqual(data["data"][0]["embedding"], [0.1, 0.2, 0.3])
+        self.assertListEqual(await self.get_events(), [
+            {"product": "myembedding/none/embedding", "quantity": 7},
+        ])
+
+    async def test_generative_replies_parsed_without_decimals(self):
+        # Run-3 #6, #25: chat and responses replies go through parse_reply
+        # (floats, not Decimals) and are still marked and billed.
+        for path, body in (
+                ("/v1/chat/completions", {"model": "mymodel",
+                    "messages": [{"role": "user", "content": "hi"}]}),
+                ("/v1/responses", {"model": "mymodel", "input": "hi"})):
+            with self.subTest(path=path), mock.patch.object(proxy,
+                    "parse_reply", wraps=proxy.parse_reply) as parse:
+                async with self.client.post(path, headers=self.AUTH,
+                        json=body) as res:
+                    self.assertEqual(res.status, 200)
+                    data = await res.json()
+                self.assertEqual(parse.call_count, 1)
+                self.assertIn(provenance.FIELD, data)
+        self.assertEqual(len(await self.get_events(expect=4)), 4)
+
+
+class TestReplyParsing(unittest.TestCase):
+    """Run-3 #6, #8, #25: non-streaming replies parsed cheaply."""
+
+    def test_numbers_are_floats(self):
+        data = proxy.parse_reply(
+            b'{"lp":[-0.1,1e-5,-1.5E+3],"usage":{"prompt_tokens":3}}')
+        self.assertEqual([type(v) for v in data["lp"]], [float] * 3)
+        self.assertIs(type(data["usage"]["prompt_tokens"]), int)
+
+    def test_out_of_range_number_still_forwards_unmarked_body(self):
+        # Kept exact (Decimal) so provenance.mark still falls back to the
+        # upstream bytes instead of emitting a bare Infinity.
+        body = b'{"x": 1e400, "y": -Infinity, "usage": {}}'
+        data = proxy.parse_reply(body)
+        self.assertIsInstance(data["x"], decimal.Decimal)
+        self.assertEqual(data["y"], float("-inf"))
+        out, _ = provenance.mark({}, body, data, "m", "r")
+        self.assertIs(out, body)
+
+    def test_marked_body_unchanged_by_float_parsing(self):
+        # Same bytes as the Decimal parse produced before.
+        body = (b'{"lp":[0.1,-2.5e-7,0.30000000000000004,1.0,'
+            b'123456789.123456789],"usage":{"prompt_tokens":1}}')
+        old = json.loads(body, parse_float=decimal.Decimal)
+        new = proxy.parse_reply(body)
+        fields = {"request_id": "r", "timestamp": "t"}
+        with mock.patch.object(provenance, "build", return_value=fields):
+            self.assertEqual(provenance.mark({}, body, new, "m", "r"),
+                provenance.mark({}, body, old, "m", "r"))
+
+    def test_trailing_usage_read_from_the_tail(self):
+        cases = [
+            b'{"data":[{"embedding":[0.1]}],"usage":{"prompt_tokens":7}}',
+            b'{"data": [], "usage" : {"prompt_tokens": 7} }\n',
+            b'{\n  "usage":\n  {"prompt_tokens": 7}\n}',
+        ]
+        for body in cases:
+            with self.subTest(body=body):
+                with mock.patch.object(proxy, "parse_reply",
+                        side_effect=AssertionError):
+                    usage = proxy.reply_usage(body)
+                self.assertEqual(usage, {"prompt_tokens": 7})
+                self.assertEqual(usage, json.loads(body)["usage"])
+
+    def test_other_layouts_fall_back_to_a_full_parse(self):
+        cases = [
+            # usage not last
+            b'{"usage":{"prompt_tokens":7},"data":[]}',
+            # a nested usage at the end
+            b'{"usage":{"prompt_tokens":7},"x":{"usage":{"prompt_tokens":9}}}',
+            b'{"usage":{"prompt_tokens":7},"x":[{"usage":{}}]}',
+            # a usage value that is not an object
+            b'{"usage":{"prompt_tokens":7},"x":{"y":1,"usage":5}}',
+            # "usage" escaped inside a string is never taken for a key
+            b'{"usage":{"prompt_tokens":7},"m":"\\",\\"usage\\":{}}"}',
+            b'{"usage":{"prompt_tokens":7},"m":"{\\"usage\\":{}}"}',
+        ]
+        for body in cases:
+            with self.subTest(body=body):
+                self.assertEqual(proxy.reply_usage(body),
+                    {"prompt_tokens": 7})
+        with self.assertRaises(KeyError):
+            proxy.reply_usage(b'{"data":[]}')
+
 
 class TestCacheSalt(LLMProxyAppTestCase):
     """LP-06: per-key prefix-cache isolation via vLLM's cache_salt."""
@@ -1839,6 +2112,65 @@ class TestMetricsOnApiPort(LLMProxyAppTestCase):
             async with client.get("/metrics", headers={
                     "Authorization": "Bearer %s" % self.TOKEN}) as res:
                 self.assertEqual(res.status, 200)
+
+
+class TestSlowStreamReader(LLMProxyAppTestCase):
+    async def get_server(self, app):
+        # As deployed (app.main): handler_cancellation=False, so the handler
+        # outlives a client that goes away and drains the backend for usage.
+        class Server(aiohttp.test_utils.TestServer):
+            async def _make_runner(self, **kwargs):
+                kwargs["handler_cancellation"] = False
+                return await super()._make_runner(**kwargs)
+        return Server(app)
+
+    async def test_stream_reader_that_stops_is_cut_off_and_billed(self):
+        # Run-3 #11 / RE-03: a client that stops reading a stream held the
+        # backend connection (shared pool) and its slot for good. It is cut
+        # off after timeout_read; the backend is still drained, so the
+        # usage is billed as on any disconnect.
+        ratelimit.flush()
+        self.addCleanup(ratelimit.flush)
+        reader, writer = await self.stalled_client("/v1/chat/completions",
+            {"model": "mymodel", "stream": True, "_stream_mode": "big",
+                "messages": [{"role": "user", "content": "hi"}]})
+        try:
+            await self.assert_cut_off(reader)
+        finally:
+            writer.close()
+        self.assertListEqual(await self.get_events(expect=2), [
+            {"product": "mymodel/none/prompt", "quantity": 1},
+            {"product": "mymodel/none/completion", "quantity": 2},
+        ])
+
+
+class TestBackendPool(unittest.IsolatedAsyncioTestCase):
+    """The shared HTTP backend pool size is configurable (#519 W3)."""
+
+    async def asyncSetUp(self):
+        self.db_fd, self.db_path = tempfile.mkstemp()
+
+    async def asyncTearDown(self):
+        os.close(self.db_fd)
+        os.unlink(self.db_path)
+
+    async def _limit(self, **extra):
+        app = await create_app({"timeout_connect": 1, "timeout_read": 1,
+            "db": {"uri": "sqlite://%s" % self.db_path}, "backends": {},
+            "metrics": {"enabled": False}, **extra})
+        limit = app["client"].connector.limit
+        await app["client"].close()
+        await app["ws_client"].close()
+        return limit
+
+    async def test_limit(self):
+        self.assertEqual(await self._limit(), 100)
+        self.assertEqual(await self._limit(backend_max_connections=7), 7)
+
+    def test_validation(self):
+        for bad in (0, -1, "5", 1.5, True):
+            with self.subTest(bad=bad), self.assertRaises(config.ConfigError):
+                config.validate({"backend_max_connections": bad})
 
 
 class TestServerHeader(LLMProxyAppTestCase):

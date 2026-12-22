@@ -11,13 +11,13 @@ double-count input. Mapped to the existing `model/device/prompt|completion`
 products (cache tokens folded into prompt); no new rate.
 """
 
-import decimal
-import json
 
 import aiohttp
 import aiohttp.web
 
-from . import auth, billing, budget, metrics, provenance, proxy, streaming
+from . import (
+    auth, billing, budget, metrics, provenance, proxy, streaming, urlguard,
+)
 
 
 def _input_tokens(usage):
@@ -107,7 +107,7 @@ async def messages(f_req):
 
     # Post-budget: an enforce contract may clamp or default max_tokens, and
     # budget_tokens must stay below the final value.
-    async with proxy.request(f_req,
+    async with proxy.request(f_req, urlguard.media_transform(f_req),
             post_budget_transform=_fill_thinking_budget, user=user,
             backend_type="chat") as (b_res, b_name, b_cfg):
         app.logger.debug("Backend request completed")
@@ -125,7 +125,7 @@ async def messages(f_req):
             usage = usage_acc.usage()
         else:
             body = await proxy.read_body(f_req, b_name, b_res)
-            data = json.loads(body, parse_float=decimal.Decimal)
+            data = proxy.parse_reply(body)
             f_hdrs = {"Content-Type":
                 b_res.headers.get("Content-Type", "application/octet-stream")}
             body, p_hdrs = budget.mark(f_req, body, data, b_name)

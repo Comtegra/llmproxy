@@ -13,6 +13,13 @@ limit came from a per-model config and per ``(user,)`` when it came from the
 global config, so a global ``rpm`` is N-per-user (not one hard cap shared by
 all users) and a per-model limit is scoped to that model.
 
+Without any configured ``concurrency`` an HTTP request still gets
+DEFAULT_CONCURRENCY per user: every HTTP backend call shares one connection
+pool, and one key holding all of it made every other client's request time
+out with 504 (audit run-3 #5). An explicit ``concurrency`` (0 included)
+replaces the default. Realtime sessions are left out: they have a pool and a
+per-key limit of their own (realtime_max_sessions_per_key).
+
 Counters are process-local and in-memory; a restart resets the windows.
 """
 
@@ -27,6 +34,11 @@ from . import errors, metrics
 
 # Dimensions enforced in phase 1. Phase 2 appends the two ``*_tpd`` entries.
 _DIMENSIONS = ("rpm", "concurrency")
+
+# In-flight HTTP requests per user when no concurrency is configured at any
+# level. Well above what one client needs, and well below the shared backend
+# pool (backend_max_connections, default 100).
+DEFAULT_CONCURRENCY = 32
 
 # Sliding-window length for rpm, in seconds.
 RPM_WINDOW = 60
@@ -59,12 +71,13 @@ def flush():
     _concurrency.clear()
 
 
-def resolve(user, model, cfg):
+def resolve(user, model, cfg, default_concurrency=None):
     """Return ``{dimension: (limit, bucket_key)}`` for dimensions with a limit.
 
-    Precedence (phase 1): per-model then global. ``0`` exempts (omitted);
-    absent falls through. Bucket key is ``(uid, model)`` for a per-model limit
-    and ``(uid,)`` for a global one, so the counter is per-user in both cases.
+    Precedence (phase 1): per-model then global, then ``default_concurrency``
+    for concurrency only. ``0`` exempts (omitted); absent falls through.
+    Bucket key is ``(uid, model)`` for a per-model limit and ``(uid,)`` for a
+    global one or the default, so the counter is per-user in all cases.
     """
     uid = user["id"] if user else _ANON
     model_rl = cfg.get("backends", {}).get(model, {}) \
@@ -79,6 +92,8 @@ def resolve(user, model, cfg):
                 resolved[dim] = (v, (uid, model))
             continue  # 0 => unlimited; per-model present => stop here
         v = global_rl.get(dim)
+        if v is None and dim == "concurrency":
+            v = default_concurrency
         if v is not None and v != 0:
             resolved[dim] = (v, (uid,))
         # else: nothing configured => no enforcement for this dimension
@@ -120,7 +135,9 @@ async def slot(f_req, user, b_name, b_cfg):
     normal completion, handler exceptions, backend timeouts and mid-stream
     client disconnect (the streaming drain keeps the handler alive).
     """
-    resolved = resolve(user, b_name, f_req.app["config"])
+    default = (None if b_cfg.get("type") == "realtime"
+        else DEFAULT_CONCURRENCY)
+    resolved = resolve(user, b_name, f_req.app["config"], default)
 
     # 1. rpm — sliding window of admitted timestamps.
     if "rpm" in resolved:

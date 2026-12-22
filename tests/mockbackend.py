@@ -10,6 +10,17 @@ async def health(req):
     return aiohttp.web.Response()
 
 
+# Form and body fields the mock reads as test controls. File conversion
+# forwards only an allow-list of form fields (files.FORM_FIELDS); the test
+# base class adds these to it.
+CONTROL_FIELDS = frozenset({
+    "_chunked_nonstream", "_claim_raw", "_duration", "_echo", "_engine_raw",
+    "_fail", "_nested", "_no_claim", "_no_input", "_no_request_id",
+    "_no_text", "_no_usage", "_omit_duration", "_omit_page_count", "_pages",
+    "_poll_fail", "_polls", "_request_id_raw", "_stream_mode", "_terminal",
+    "_text", "_text_size", "_trigger_error", "_usage_absent", "_usage_raw"})
+
+
 async def chat(req):
     b = await req.json()
     req.app.setdefault("chat_bodies", []).append(b)
@@ -76,6 +87,9 @@ async def chat(req):
     })
 
 
+BIG_STREAM_BYTES = 32 * 1024 ** 2
+
+
 async def _chat_stream(req, msg, mode):
     res = aiohttp.web.StreamResponse(
         headers={"Content-Type": "text/event-stream"})
@@ -85,7 +99,21 @@ async def _chat_stream(req, msg, mode):
     async def send(obj):
         await res.write(b"data: " + json.dumps(obj).encode() + b"\n\n")
 
-    if mode == "split_usage":
+    if mode == "huge_event":
+        # One 2 MiB event, as echo + logprobs make the first one.
+        await send({"choices": [{"delta": {"content": "hi"}}]})
+        await send({"choices": [{"delta": {"content": "x" * 2 ** 21}}]})
+        await send({"choices": [],
+            "usage": {"prompt_tokens": 1, "completion_tokens": 2}})
+    elif mode == "big":
+        # BIG_STREAM_BYTES of content, more than the socket buffers hold
+        # for a client that stops reading.
+        piece = {"choices": [{"delta": {"content": "x" * 65536}}]}
+        for _ in range(BIG_STREAM_BYTES // 65536):
+            await send(piece)
+        await send({"choices": [],
+            "usage": {"prompt_tokens": 1, "completion_tokens": 2}})
+    elif mode == "split_usage":
         # Realistic vLLM: content chunk carries finish_reason but NO usage;
         # usage arrives in a SEPARATE trailing chunk with empty choices.
         await send({"choices": [{"delta": {"content": "hi"},
@@ -540,7 +568,10 @@ async def speech(req):
     if (status := req.app["speech_control"].get("status")) is not None:
         return aiohttp.web.json_response(
             {"error": {"message": "boom"}}, status=status)
-    return aiohttp.web.Response(body=SPEECH_AUDIO,
+    audio = SPEECH_AUDIO
+    if (size := req.app["speech_control"].get("size")) is not None:
+        audio = b"RIFF" + bytes(size)
+    return aiohttp.web.Response(body=audio,
         content_type="audio/" + body["response_format"])
 
 

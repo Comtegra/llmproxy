@@ -19,6 +19,10 @@ logger = logging.getLogger(__name__)
 _mongo_clients = {}
 _mongo_lock = asyncio.Lock()
 
+# SQLite schema version stamped in PRAGMA user_version. 2 added the index on
+# api_key.secret.
+SQLITE_SCHEMA_VERSION = 2
+
 # Default serverSelectionTimeoutMS for Mongo clients (see MongoDatabase._connect).
 SERVER_SELECTION_TIMEOUT_MS = 5000
 
@@ -220,6 +224,7 @@ class MongoDatabase:
             exact=False):
         # Mongo always matches the full digest; `exact` is accepted for
         # interface parity with SQLite.
+        import bson.errors
         import pymongo.errors
 
         if secret_hash == "":
@@ -239,19 +244,41 @@ class MongoDatabase:
             if key is None:
                 return []
 
+            user_id = key.get("user_id")
+            if user_id is None:
+                logger.warning("LLM API key %s has no user_id; rejecting it",
+                    key.get("_id"))
+                return []
+
+            # The platform disables an account by setting rest_users.disabled
+            # (cgc-server disable_user) without touching its API keys, so the
+            # flag has to be checked here or a disabled account keeps using
+            # every LLM endpoint. Same filter the platform uses itself.
             user = await self.db["cgc"]["rest_users"].find_one(
-                {"_id": key["user_id"]})
+                {"_id": user_id, "disabled": {"$ne": True}})
             if user is None:
                 return []
-        except pymongo.errors.PyMongoError as e:
+        except (pymongo.errors.PyMongoError, bson.errors.BSONError) as e:
             raise DatabaseError(e) from e
+
+        namespace = user.get("namespace")
+        if not isinstance(namespace, str) or not namespace:
+            # Billing needs the namespace; an incomplete account is not a
+            # valid principal (it used to crash with KeyError -> 500).
+            logger.warning("Account %s of LLM API key %s has no namespace; "
+                "rejecting the key", user_id, key.get("_id"))
+            return []
+
+        org_id = user.get("org_id")
+        tier = user.get("subscription_level")
 
         return [{
             "id": key["_id"],
-            "_user_id": key["user_id"],
-            "_namespace": user["namespace"],
-            "_org_id": str(user.get("org_id", "")),
-            "_tier": user.get("subscription_level", ""),
+            "_user_id": user_id,
+            "_namespace": namespace,
+            # Never str(None): a null org_id must not be billed to "None".
+            "_org_id": "" if org_id is None else str(org_id),
+            "_tier": "" if tier is None else tier,
             "secret": key["secret"],
             "expires": key.get("date_expiry", None),
             "comment": key.get("comment"),
@@ -302,22 +329,25 @@ class SqliteDatabase:
         self.db = await aiosqlite.connect(path)
         logger.debug("Connected to database")
 
-        # user_version is the schema-initialization marker (0 = uninitialized).
-        # schema.sql is idempotent (CREATE TABLE IF NOT EXISTS), so applying it
-        # to a version-0 database that already has the tables — e.g. one made
-        # with `sqlite3 db.sqlite < schema.sql`, which does not stamp
-        # user_version — is safe and simply heals the marker to 1. NOTE: this is
-        # a single-version init, not a migration ladder; a future schema v2 needs
-        # real migrations here, and a divergent v0 table would be accepted as-is
-        # (surfacing only at query time) rather than failing loudly at startup.
+        # user_version is the schema marker (0 = uninitialized). schema.sql is
+        # idempotent (CREATE ... IF NOT EXISTS), so re-applying it to any older
+        # version is safe: a version-0 database that already has the tables
+        # (e.g. one made with `sqlite3 db.sqlite < schema.sql`, which does not
+        # stamp user_version) simply heals the marker, and a version-1 database
+        # gains what was added since (the api_key.secret index). NOTE: this
+        # only supports additive changes; a schema that alters existing
+        # tables needs real migrations here, and a divergent table is accepted
+        # as-is (surfacing only at query time) rather than failing at startup.
         cur = await self.db.execute("PRAGMA user_version")
         ver, = await cur.fetchone()
-        if ver == 0:
+        if ver < SQLITE_SCHEMA_VERSION:
             schema = importlib.resources.files("llmproxy") \
                 .joinpath("schema.sql").read_text()
             await self.db.executescript(schema)
-            await self.db.execute("PRAGMA user_version = 1")
-            logger.info("Initialized database to version 1")
+            await self.db.execute(
+                "PRAGMA user_version = %d" % SQLITE_SCHEMA_VERSION)
+            logger.info("Initialized database to version %d",
+                SQLITE_SCHEMA_VERSION)
 
         self.db.row_factory = self.dict_factory
 

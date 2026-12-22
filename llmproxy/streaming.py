@@ -1,3 +1,4 @@
+import asyncio
 import contextlib
 import decimal
 import json
@@ -7,15 +8,63 @@ import aiohttp.web
 from .budget_headers import EXPOSE_HEADERS
 
 
-async def readuntil(stream, separator: bytes = b"\n") -> bytes:
-    result = bytearray()
-    while not result.endswith(separator):
-        b = await stream.read(1)
-        if not b:
-            break
-        result += b
+# Largest SSE event (block up to the blank line) read from a backend, unless
+# the top-level option max_sse_event_bytes says otherwise.
+MAX_EVENT_BYTES_DEFAULT = 16 * 1024 ** 2
 
-    return result
+# An SSE event ends with a blank line; lines end with LF, CRLF or CR.
+_EVENT_ENDS = (b"\n\n", b"\r\n\r\n", b"\r\r")
+
+
+class EventTooLarge(aiohttp.ClientPayloadError):
+    """A backend SSE event grew past the cap (a backend failure: 502)."""
+
+
+class EventReader:
+    """Read SSE events (each up to and including its blank line) from a
+    backend stream.
+
+    Reads whatever the stream has buffered and splits it in memory. The
+    former reader took one byte per await with no bound, so a single huge
+    event (echo + logprobs grow the first one with the prompt) cost about
+    0.3 s of CPU per MB and all of it in memory (audit run-3 #12, RE-04).
+    An event longer than ``max_bytes`` raises EventTooLarge. At EOF the
+    rest (an unterminated event) is returned once, then ``b""``.
+    """
+
+    def __init__(self, stream, max_bytes=MAX_EVENT_BYTES_DEFAULT):
+        self._stream = stream
+        self._max = max_bytes
+        self._buf = bytearray()
+        self._scanned = 0  # no event end starts before this offset
+        self._eof = False
+
+    def _event_end(self):
+        start = max(0, self._scanned - 3)
+        ends = [i + len(sep) for sep in _EVENT_ENDS
+            if (i := self._buf.find(sep, start)) != -1]
+        self._scanned = len(self._buf)
+        return min(ends) if ends else None
+
+    async def __call__(self):
+        while True:
+            end = self._event_end()
+            if (end or len(self._buf)) > self._max:
+                raise EventTooLarge("SSE event larger than %d bytes"
+                    % self._max)
+            if end is not None:
+                event = bytes(self._buf[:end])
+                del self._buf[:end]
+                self._scanned = 0
+                return event
+            if self._eof:
+                event = bytes(self._buf)
+                self._buf.clear()
+                return event
+            if data := await self._stream.readany():
+                self._buf += data
+            else:
+                self._eof = True
 
 
 def parse_sse_event(raw_event):
@@ -74,6 +123,29 @@ async def drain(read_block, write_block, on_chunk, on_disconnect=None,
                 on_disconnect(e)
 
 
+async def write_in_time(f_req, aw):
+    """Await one write to the client (``prepare``, ``write``, ``write_eof``),
+    giving up after ``timeout_read`` seconds.
+
+    A client that stops reading makes aiohttp's write wait in drain() for
+    good, and the handler keeps its backend connection (of the shared pool)
+    and its concurrency slot all that time (audit run-3 #5/#11, RE-03). On
+    timeout the connection is aborted -- not closed, which would keep
+    flushing the buffered data -- and asyncio.TimeoutError is raised. It is
+    an OSError since Python 3.11, so callers treat it like a disconnect.
+    """
+    timeout = f_req.app["config"]["timeout_read"]
+    try:
+        return await asyncio.wait_for(aw, timeout)
+    except asyncio.TimeoutError:
+        f_req.app.logger.warning(
+            "Client stopped reading for %ss; connection dropped: "
+            "request_id=%s", timeout, f_req["request_id"])
+        if (transport := f_req.transport) is not None:
+            transport.abort()
+        raise
+
+
 def set_prepared_headers(f_req, f_res):
     """Set the headers the middlewares add, on a response the handler prepares.
 
@@ -117,19 +189,32 @@ async def stream_through(f_req, b_res, on_chunk, extra_headers=None):
     # which wrapped prepare in the same try/except as the write loop).
     disconnected = False
     try:
-        await f_res.prepare(f_req)
+        await write_in_time(f_req, f_res.prepare(f_req))
     except OSError as e:
         app.logger.info("Client disconnected: %s", e)
         disconnected = True
 
-    async def read_block():
-        return await readuntil(b_res.content, b"\n\n")
+    read_block = EventReader(b_res.content, app["config"].get(
+        "max_sse_event_bytes", MAX_EVENT_BYTES_DEFAULT))
 
-    await drain(read_block, f_res.write, on_chunk,
-        on_disconnect=lambda e: app.logger.info("Client disconnected: %s", e),
-        disconnected=disconnected)
+    # A client that stops reading is cut off like one that disconnects: the
+    # drain keeps reading the backend for usage, so it is billed as before.
+    try:
+        await drain(read_block, lambda chunk: write_in_time(f_req,
+                f_res.write(chunk)), on_chunk,
+            on_disconnect=lambda e: app.logger.info("Client disconnected: %s",
+                e),
+            disconnected=disconnected)
+    except EventTooLarge:
+        # Headers and earlier events are out: no error response can follow,
+        # so cut the connection (the client sees an unterminated stream)
+        # and let proxy.backend_errors log and count it like a backend
+        # that died mid-stream. Nothing is billed, as then.
+        if (transport := f_req.transport) is not None:
+            transport.abort()
+        raise
 
     with contextlib.suppress(OSError):
-        await f_res.write_eof()
+        await write_in_time(f_req, f_res.write_eof())
 
     return f_res
