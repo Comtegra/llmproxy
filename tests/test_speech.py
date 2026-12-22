@@ -25,7 +25,7 @@ class TestSpeech(LLMProxyAppTestCase):
             return res.status, res.headers, await res.read()
 
     async def characters(self):
-        async with self.client.get("/metrics") as res:
+        async with self.metrics_get() as res:
             parsed = _parse_metrics(await res.text())
         for line in parsed.get("llmproxy_speech_characters_total", []):
             if 'model="mytts"' in line:

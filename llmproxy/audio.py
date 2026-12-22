@@ -31,7 +31,7 @@ async def transcriptions(f_req):
         await proxy.check_response(app, b_name, b_res,
             request_id=f_req["request_id"])
 
-        body = await b_res.content.read()
+        body = await proxy.read_body(f_req, b_name, b_res)
         data = json.loads(body, parse_float=decimal.Decimal)
 
         # Duration (seconds) is the only billable quantity for transcription. If

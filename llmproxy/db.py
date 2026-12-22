@@ -22,6 +22,11 @@ _mongo_lock = asyncio.Lock()
 # Default serverSelectionTimeoutMS for Mongo clients (see MongoDatabase._connect).
 SERVER_SELECTION_TIMEOUT_MS = 5000
 
+# Default socketTimeoutMS: pymongo's own default is no timeout at all, so a
+# Mongo that stops answering on an open connection (frozen pod, lost node,
+# network partition -- no RST) made every operation on it wait forever.
+SOCKET_TIMEOUT_MS = 10000
+
 
 async def shutdown_all():
     """Close every process-global database client.
@@ -162,10 +167,16 @@ class MongoDatabase:
 
         # pymongo's default server selection timeout is 30 s: during a Mongo
         # outage every auth lookup, billing write and health ping would hang
-        # that long. A URI that sets serverSelectionTimeoutMS itself wins.
+        # that long. Its default socket timeout is infinite: when Mongo stops
+        # answering on an already open connection, the billing write held the
+        # client's request forever (never buffered) and the health ping never
+        # returned, so /readyz stayed 200 and llmproxy_db_up stayed 1.
+        # A URI that sets either option itself wins.
         opts = {}
         if "serverselectiontimeoutms" not in uri.lower():
             opts["serverSelectionTimeoutMS"] = SERVER_SELECTION_TIMEOUT_MS
+        if "sockettimeoutms" not in uri.lower():
+            opts["socketTimeoutMS"] = SOCKET_TIMEOUT_MS
 
         self.db = motor.motor_asyncio.AsyncIOMotorClient(uri,
             tz_aware=True, connect=True,
@@ -329,10 +340,12 @@ class SqliteDatabase:
                 INSERT INTO api_key (id, secret, type, expires, comment)
                 VALUES (?, ?, 'LLM', ?, ?)
                 """, (id_, secret_hash, expires, comment))
+            # Inside the try: a failed commit (disk full, I/O error, lock
+            # timeout) must surface as DatabaseError like a failed INSERT,
+            # so callers (billing above all) fail loud instead of losing it.
+            await self.db.commit()
         except sqlite3.DatabaseError as e:
             raise DatabaseError(e) from e
-
-        await self.db.commit()
 
         return id_
 
@@ -379,10 +392,12 @@ class SqliteDatabase:
                 await self.db.execute("""
                     UPDATE api_key SET comment = ? WHERE id = ?
                     """, (kwargs["comment"], user["id"]))
+            # Inside the try: a failed commit (disk full, I/O error, lock
+            # timeout) must surface as DatabaseError like a failed INSERT,
+            # so callers (billing above all) fail loud instead of losing it.
+            await self.db.commit()
         except sqlite3.DatabaseError as e:
             raise DatabaseError(e) from e
-
-        await self.db.commit()
 
     async def billing_record_add(self, user, time, resources, request_id):
         try:
@@ -392,7 +407,9 @@ class SqliteDatabase:
                         (created, api_key, product, quantity, rid)
                     VALUES (?, ?, ?, ?, ?)
                     """, (time, user["id"], name, quant, str(request_id)))
+            # Inside the try: a failed commit (disk full, I/O error, lock
+            # timeout) must surface as DatabaseError like a failed INSERT,
+            # so callers (billing above all) fail loud instead of losing it.
+            await self.db.commit()
         except sqlite3.DatabaseError as e:
             raise DatabaseError(e) from e
-
-        await self.db.commit()

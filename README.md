@@ -506,8 +506,9 @@ directions and adds the gateway around them:
   backend session is closed. Sessions use their own connection pool, so they
   cannot starve the HTTP endpoints; at most `realtime_max_sessions`
   (top-level, default 100) are open at once, further handshakes get 503
-  with `Retry-After`. Bound sessions per API key with
-  `[backends.<name>.rate_limit] concurrency`. A request without the
+  with `Retry-After`. One API key may hold at most
+  `realtime_max_sessions_per_key` (default 10) sessions, further handshakes
+  get 429; `[backends.<name>.rate_limit] concurrency` can lower that. A request without the
   WebSocket upgrade is a 400 and never opens a backend session.
 * **Provenance** — the 101 carries `X-AI-Generated` (transcripts derive from
   the input audio — the Art. 50(2) no-substantial-alteration carve-out — so
@@ -548,7 +549,7 @@ Metrics are controlled by the `[metrics]` section in
 [metrics]
 enabled = true        # set to false to disable the /metrics endpoint
 path = "/metrics"     # path under which metrics are served
-port = 9090           # serve metrics on a separate listener, not the API port
+#port = 9090          # serve metrics on a separate listener, not the API port
 #host = "0.0.0.0"     # bind address of that listener (requires port)
 #token = "..."        # bearer token the scraper must send; else 404
 ```
@@ -556,10 +557,12 @@ port = 9090           # serve metrics on a separate listener, not the API port
 **Do not expose the metrics to API clients.** The `user` labels name every
 API key's owner and show who is using which model right now. Without `port`
 the endpoint shares the API listener, so anyone who can reach the API can
-read it unless the ingress blocks the path. Set `port` (and keep that port
-out of the public Service/Ingress), set a `token` (or the
-`LLMPROXY_METRICS_TOKEN` env var), or both. The endpoint never sends CORS
-headers. A scrape without the right token gets `404`.
+read it unless the ingress blocks the path: deny `/metrics` (and everything
+under it) for the public host on the ingress, and check it from outside.
+Alternatively set `port` (and keep that port out of the public
+Service/Ingress); a `token` (or the `LLMPROXY_METRICS_TOKEN` env var) adds a
+second check. The endpoint never sends CORS headers. A scrape without the
+right token gets `404`.
 
 ### Available metrics
 
@@ -590,11 +593,11 @@ headers. A scrape without the right token gets `404`.
 If you run Prometheus Operator (kube-prometheus-stack), the full path
 from deploy to Grafana is:
 
-1. **Deploy** the new llmproxy version with `[metrics] port = 9090` and
-   add a `metrics` port (9090) to the Service. Do not route that port from
-   the Ingress. With a `token`, store it in a Secret, pass it to the proxy
-   as `LLMPROXY_METRICS_TOKEN`, and reference the same Secret in the
-   ServiceMonitor's `authorization` (see the manifests).
+1. **Deploy** llmproxy and block `/metrics` on the public Ingress (or set
+   `[metrics] port = 9090` and add a `metrics` port to the Service, not
+   routed from the Ingress). With a `token`, store it in a Secret, pass it
+   to the proxy as `LLMPROXY_METRICS_TOKEN`, and reference the same Secret
+   in the ServiceMonitor's `authorization` (see the manifests).
 
 2. **Create a ServiceMonitor** so Prometheus Operator automatically
    starts scraping:
@@ -802,7 +805,10 @@ not kill the proxy.
 **Startup.** The proxy retries the database with exponential backoff (1 s up
 to 30 s) for `db.startup_timeout` seconds (default 300) and only then exits
 with an error, so a wrong URI still fails loudly. MongoDB clients use
-`serverSelectionTimeoutMS=5000` unless the URI sets it.
+`serverSelectionTimeoutMS=5000` and `socketTimeoutMS=10000` unless the URI
+sets them (pymongo's own socket timeout is infinite: a Mongo that stops
+answering without closing the connection would hang requests and the health
+check forever).
 
 **While running.** A background task pings MongoDB every
 `db.health_interval` seconds (default 5). While a ping fails:
@@ -810,15 +816,26 @@ with an error, so a wrong URI still fails loudly. MongoDB clients use
 * `GET /readyz` returns 503 (200 otherwise), so a readiness probe takes the
   pod out of the Service without restarting it;
 * every `/v1/*` request is rejected with 503 and `Retry-After: 5` before it
-  reaches a backend, so no traffic is served that cannot be billed. `/readyz`
-  and `/metrics` are never blocked;
+  reaches a backend, so no traffic is served that cannot be billed. `/readyz`,
+  `/livez` and the metrics are never blocked;
 * an API-key lookup that misses the auth cache returns 503.
 
 In Kubernetes, point the readiness probe and a startup probe at `/readyz`.
 Keep the startup probe window (`periodSeconds` x `failureThreshold`) longer
-than `db.startup_timeout`, and keep liveness on `/metrics` (on the metrics
-port when `[metrics] port` is set; with a token, use a `tcpSocket` probe
-instead) so a database outage never restarts the container.
+than `db.startup_timeout`, and point liveness at `/livez` on the API port: it
+answers whenever the event loop does, so a database outage never restarts
+the container.
+
+```yaml
+livenessProbe:
+  httpGet: {path: /livez, port: 8080}
+readinessProbe:
+  httpGet: {path: /readyz, port: 8080}
+startupProbe:
+  httpGet: {path: /readyz, port: 8080}
+  failureThreshold: 36
+  periodSeconds: 10
+```
 
 ```toml
 [db]

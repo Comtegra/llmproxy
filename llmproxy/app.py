@@ -189,7 +189,7 @@ def reload_config(app):
     # never has to wait out the TTL or require a restart. The rate-limit windows
     # are flushed too so new limits start from a clean slate.
     auth.flush_cache()
-    ratelimit.flush()
+    ratelimit.flush_windows()
 
     app.logger.info("Config reloaded (auth cache + rate-limit windows "
         "flushed). Configured backends: %s",
@@ -253,12 +253,15 @@ async def create_app(cfg):
         aiohttp.web.post("/v1/responses", responses.responses),
         # Readiness: 503 while the database is unreachable (see health.py).
         aiohttp.web.get(health.READYZ_PATH, health.readyz),
+        aiohttp.web.get(health.LIVEZ_PATH, health.livez),
     ]
 
-    # Prometheus metrics endpoint.  The path is configurable; defaults
-    # to "/metrics".  When disabled the endpoint is simply not registered.
-    # With [metrics] port it is served ONLY on that separate listener (one
-    # the public ingress does not route to), not on the API port (LP-02).
+    # Prometheus metrics endpoint.  The series name customers and their live
+    # activity (LP-02), so they must not reach API clients.  By default they
+    # are served on the API port and the deployment keeps the path off the
+    # public ingress; with [metrics] port they are served ONLY on that
+    # separate listener instead.  The path defaults to "/metrics"; when
+    # disabled the endpoint does not exist at all.
     metrics_cfg = cfg.get("metrics", {})
     metrics_path = metrics_cfg.get("path", "/metrics")
     metrics_enabled = metrics_cfg.get("enabled", True)

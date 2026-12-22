@@ -354,6 +354,31 @@ async def check_response(app, b_name, b_res, expected_status=200,
     raise aiohttp.web.HTTPBadGateway()
 
 
+# Default cap on a non-streaming backend reply that the proxy buffers and
+# parses (top-level max_response_body). A safety net, set well above any
+# legitimate reply: large embedding batches run to tens of MiB.
+RESPONSE_BODY_LIMIT = 256 * 1024 * 1024
+
+
+async def read_body(f_req, b_name, b_res, limit=None):
+    """Read a non-streaming backend reply, at most ``limit`` bytes.
+
+    The reply is buffered and parsed in the single worker; without a cap a
+    client could make it grow with the prompt (prompt_logprobs, echo,
+    top_logprobs, many embedding inputs) until the worker runs out of
+    memory (audit run-2). Above the cap: 502, logged."""
+    app = f_req.app
+    if limit is None:
+        limit = app["config"].get("max_response_body", RESPONSE_BODY_LIMIT)
+    try:
+        return await read_limited(b_res, limit)
+    except ValueError as e:
+        app.logger.error("Backend %s reply exceeds %d bytes, not forwarded: "
+            "request_id=%s", b_name, limit, f_req["request_id"])
+        raise aiohttp.web.HTTPBadGateway(
+            text="Backend response too large") from e
+
+
 async def read_limited(response, limit):
     """Bound actual decoded bytes, including chunked/compressed responses."""
     body = bytearray()

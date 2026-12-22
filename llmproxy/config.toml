@@ -9,9 +9,15 @@ port = 8080
 timeout_connect = 5  # connection timeout
 timeout_read = 60  # response timeout (global default sock_read; override per-backend)
 
+# Largest non-streaming backend reply the proxy buffers and parses, bytes
+# (default 256 MiB). Above it the client gets 502 and nothing is billed.
+#max_response_body = 268435456
+
 # Realtime (WebSocket) sessions open at once, all realtime backends together.
 # They have their own connection pool; a handshake over the limit gets 503.
 #realtime_max_sessions = 100
+# ... and per API key (on top of any [rate_limit] concurrency); over it: 429.
+#realtime_max_sessions_per_key = 10
 
 # Maximum accepted request body size in bytes. Default is 2 GiB so audio and
 # PDF uploads work; lower it if this proxy only serves text endpoints.
@@ -92,22 +98,23 @@ http_origin = "*"
 [metrics]
 
 # Prometheus metrics endpoint.
-# Set enabled = false to disable the /metrics endpoint entirely.
+# Set enabled = false to disable the metrics endpoint entirely.
 enabled = true
 
 # Path under which the metrics endpoint is served.
 path = "/metrics"
 
 # The metrics name every API key's owner and what they use right now, so
-# they must not be reachable by API clients. Do at least one of:
+# they must not be reachable by API clients. By default they are served on
+# the API port: keep the path off the public ingress (deny /metrics there).
 #
-# Serve them on a separate listener (not on the API port) that the public
-# ingress does not route to. host defaults to 0.0.0.0.
+# Or serve them only on a separate listener (never on the API port) that
+# the public ingress does not route to. host defaults to 0.0.0.0.
 #port = 9090
 #host = "0.0.0.0"
 #
-# Require a bearer token from the scraper (scrapes without it get 404).
-# Prefer the LLMPROXY_METRICS_TOKEN env var over writing it here.
+# Optionally require a bearer token from the scraper as well (scrapes
+# without it get 404). Prefer the LLMPROXY_METRICS_TOKEN env var.
 #token = ""
 
 [db]
@@ -119,7 +126,8 @@ path = "/metrics"
 uri = "sqlite://db.sqlite"
 
 # MongoDB clients default to serverSelectionTimeoutMS=5000 (pymongo's own
-# default is 30 s); set serverSelectionTimeoutMS in the URI to override it.
+# default is 30 s) and socketTimeoutMS=10000 (pymongo's own default is no
+# timeout); set either in the URI to override it.
 
 # Seconds to keep retrying the database at startup (exponential backoff,
 # 1 s -> 30 s) before exiting with an error. Keep the Kubernetes startupProbe

@@ -514,11 +514,19 @@ class TestBudgetHTTP(aiohttp.test_utils.AioHTTPTestCase):
         os.close(self.db_fd)
         os.unlink(self.db_path)
 
+    async def scrape(self):
+        async with aiohttp.ClientSession() as s:
+            async with s.get("http://127.0.0.1:%d/metrics"
+                    % self.metrics_port) as res:
+                return await res.text()
+
     async def get_application(self):
         self.db_fd, self.db_path = tempfile.mkstemp()
+        self.metrics_port = aiohttp.test_utils.unused_port()
         cfg = {"timeout_connect": 2, "timeout_read": 5,
             "db": {"uri": "sqlite://%s" % self.db_path},
             "budget": {"enabled": True}, "provenance": {"enabled": False},
+            "metrics": {"host": "127.0.0.1", "port": self.metrics_port},
             "backends": {"public": {"url": str(self.backend.make_url("")),
                 "token": "backend-only", "model": "actual-model", "device": "test",
                 "type": "chat", "max_model_len": 1000, "output_budget": dict(POLICY)}}}
@@ -613,10 +621,9 @@ class TestBudgetHTTP(aiohttp.test_utils.AioHTTPTestCase):
         self.assertEqual(len(rows), 16)
         self.assertEqual(sum(row["quantity"] for row in rows if row["product"].endswith("/completion")), 80)
         self.assertTrue(all(row["product"].startswith("public/test/") for row in rows))
-        async with self.client.get("/metrics") as res:
-            text = await res.text()
-            self.assertIn('llmproxy_truncation_total{model="public",reason="unknown",stream="true"}', text)
-            self.assertIn('llmproxy_reasoning_tokens_total{model="public"}', text)
+        text = await self.scrape()
+        self.assertIn('llmproxy_truncation_total{model="public",reason="unknown",stream="true"}', text)
+        self.assertIn('llmproxy_reasoning_tokens_total{model="public"}', text)
 
     async def test_observe_mode_unknown_default_and_no_clamping(self):
         self.app["config"]["backends"]["public"]["output_budget"]["mode"] = "observe"
@@ -660,10 +667,9 @@ class TestBudgetHTTP(aiohttp.test_utils.AioHTTPTestCase):
             async with self.client.get("/v1/models/unknown-%d" % i, headers=AUTH) as res:
                 self.assertEqual(res.status, 404)
                 self.assertEqual((await res.json())["error"]["code"], "model_not_found")
-        async with self.client.get("/metrics") as res:
-            text = await res.text()
-            self.assertIn('path="/v1/models/{id}"', text)
-            self.assertNotIn('path="/v1/models/unknown-', text)
+        text = await self.scrape()
+        self.assertIn('path="/v1/models/{id}"', text)
+        self.assertNotIn('path="/v1/models/unknown-', text)
         self.app["config"]["budget"]["enabled"] = False
         async with self.client.get("/v1/models/public", headers=AUTH) as res:
             self.assertNotIn("output_budget", await res.json())

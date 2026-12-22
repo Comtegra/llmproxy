@@ -152,6 +152,21 @@ class TestMongoConnect(unittest.IsolatedAsyncioTestCase):
             db.SERVER_SELECTION_TIMEOUT_MS)
         client.close.assert_not_called()
 
+    async def test_default_socket_timeout(self):
+        client = self._client()
+        with mock.patch("motor.motor_asyncio.AsyncIOMotorClient",
+                return_value=client) as ctor:
+            await db.MongoDatabase._connect("mongodb://h/")
+        self.assertEqual(ctor.call_args.kwargs["socketTimeoutMS"],
+            db.SOCKET_TIMEOUT_MS)
+
+    async def test_uri_socket_timeout_wins(self):
+        client = self._client()
+        with mock.patch("motor.motor_asyncio.AsyncIOMotorClient",
+                return_value=client) as ctor:
+            await db.MongoDatabase._connect("mongodb://h/?socketTimeoutMS=1234")
+        self.assertNotIn("socketTimeoutMS", ctor.call_args.kwargs)
+
     async def test_uri_server_selection_timeout_wins(self):
         client = self._client()
         with mock.patch("motor.motor_asyncio.AsyncIOMotorClient",
@@ -190,11 +205,13 @@ class TestGate(aiohttp.test_utils.AioHTTPTestCase):
 
     async def get_application(self):
         self.db_fd, self.db_path = tempfile.mkstemp()
+        self.metrics_port = aiohttp.test_utils.unused_port()
         return await create_app({
             "timeout_connect": 1,
             "timeout_read": 1,
             "db": {"uri": "sqlite://%s" % self.db_path},
             "backends": {},
+            "metrics": {"host": "127.0.0.1", "port": self.metrics_port},
         })
 
     async def test_readyz_ok_when_healthy(self):
@@ -207,8 +224,13 @@ class TestGate(aiohttp.test_utils.AioHTTPTestCase):
         res = await self.client.get("/readyz")
         self.assertEqual(res.status, 503)
 
-        res = await self.client.get("/metrics")
+        res = await self.client.get("/livez")
         self.assertEqual(res.status, 200)
+
+        async with aiohttp.ClientSession() as s:
+            async with s.get("http://127.0.0.1:%d/metrics"
+                    % self.metrics_port) as res:
+                self.assertEqual(res.status, 200)
 
         res = await self.client.post("/v1/chat/completions",
             json={"model": "x", "messages": []},

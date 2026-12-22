@@ -39,6 +39,7 @@ BACKOFF_MAX = 30
 RETRY_AFTER = 5
 
 READYZ_PATH = "/readyz"
+LIVEZ_PATH = "/livez"
 
 # Only the API is gated; probes and metrics must stay reachable while the
 # database is down so the kubelet and Prometheus can see the pod's state.
@@ -166,6 +167,13 @@ async def monitor_ctx(app):
             await task
         except asyncio.CancelledError:
             pass
+
+
+async def livez(req):
+    """Liveness: the event loop answers. Never depends on the database, so
+    a database outage takes the pod out of the Service (readyz) without
+    restarting it."""
+    return aiohttp.web.Response(text="ok")
 
 
 async def readyz(req):
