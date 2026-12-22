@@ -1,4 +1,6 @@
 import contextlib
+import hashlib
+import hmac
 import json
 import os
 import time
@@ -23,6 +25,11 @@ CONTEXT_LENGTH_MARKERS = (
     # | vLLM's --max-len ...>"; only this part is the same for every engine.
     "(state, question and options), more than the",
 )
+
+
+# Multipart fields that must not repeat: the ones the proxy routes, checks
+# or bills by.
+SINGLE_MULTIPART_FIELDS = ("model", "file", "response_format", "stream")
 
 
 def looks_like_context_length_error(body):
@@ -133,6 +140,16 @@ async def request(f_req, body_transform=None, user=None, path=None, *,
         raise aiohttp.web.HTTPUnsupportedMediaType()
     f_body = await _read_body(f_req)
 
+    if f_req.content_type == "multipart/form-data":
+        # A repeated field would let the proxy route, check and bill by the
+        # first copy while the backend reads another (Starlette takes the
+        # last): e.g. model=cheap&model=expensive (LP-05).
+        for key in SINGLE_MULTIPART_FIELDS:
+            if len(f_body.getall(key, [])) > 1:
+                raise errors.bad_request(f_req,
+                    "Invalid value for %r: expected a single field." % key,
+                    param=key)
+
     b_name = f_body.get("model")
     if b_name is None:
         b_name = default_model
@@ -196,6 +213,16 @@ async def request(f_req, body_transform=None, user=None, path=None, *,
 
     if post_budget_transform is not None:
         post_budget_transform(b_body)
+
+    if (b_cfg.get("cache_salt") and user is not None
+            and f_req.content_type == "application/json"):
+        # Isolate vLLM's prefix cache per API key (LP-06): without a salt a
+        # key can learn whether another key recently sent the same prefix
+        # (cached_tokens, or just latency). Always overwritten, so a client
+        # cannot pick another key's salt; keyed by the backend token, so it
+        # cannot be computed from the key id alone.
+        b_body["cache_salt"] = hmac.new(b_cfg["token"].encode(),
+            str(user["id"]).encode(), hashlib.sha256).hexdigest()
 
     if f_req.content_type == "application/json":
         b_body = json.dumps(b_body)

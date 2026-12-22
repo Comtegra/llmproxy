@@ -27,7 +27,20 @@ UPLOAD_PATHS = frozenset({
 })
 
 
+def warn_backend_config(app):
+    """Log configuration that works but is likely a mistake."""
+    for name, cfg in app["config"].get("backends", {}).items():
+        if cfg.get("type") in ("chat", "embedding", "transcription") \
+                and not cfg.get("token"):
+            logging.warning("Backend %s has no token: every request to it "
+                "will fail", name)
+        if cfg.get("verify_ssl") is False:
+            logging.warning("Backend %s: TLS certificate verification is "
+                "disabled (verify_ssl = false)", name)
+
+
 async def check_backends(app):
+    warn_backend_config(app)
     for name, cfg in app["config"].get("backends", {}).items():
         try:
             ssl = None if cfg.get("verify_ssl", True) else False
@@ -61,6 +74,10 @@ async def add_request_id_header(req, handler):
 
 @aiohttp.web.middleware
 async def add_cors_headers(req, handler):
+    # The metrics endpoint is for a scraper, never for a browser: no CORS
+    # headers, so a web page cannot read it cross-origin (LP-02).
+    if req.match_info.handler is metrics.metrics_handler:
+        return await handler(req)
     try:
         res = await handler(req)
     except aiohttp.web.HTTPMethodNotAllowed as e:
@@ -90,6 +107,22 @@ JSON_BODY_LIMIT = 32 * 1024 * 1024  # default cap for non-upload endpoints
 
 
 @aiohttp.web.middleware
+async def reject_content_encoding(req, handler):
+    # Request bodies are never decompressed (auto_decompress=False in
+    # create_app): aiohttp would otherwise inflate a deflate/gzip/br body in
+    # its parser, before any middleware, auth or size limit runs, so a few KB
+    # without an API key became tens of MB in memory (LP-10). No supported
+    # client compresses request bodies; refuse them explicitly instead of
+    # forwarding bytes the handler would fail to parse.
+    encoding = req.headers.get("Content-Encoding", "identity").strip().lower()
+    if encoding not in ("", "identity"):
+        raise aiohttp.web.HTTPUnsupportedMediaType(
+            text="Content-Encoding %r is not supported for request bodies" %
+                encoding[:32])
+    return await handler(req)
+
+
+@aiohttp.web.middleware
 async def limit_request_body(req, handler):
     # client_max_size must be large enough for audio uploads, but that would let
     # a client buffer gigabytes of JSON on the text endpoints and OOM the
@@ -112,6 +145,26 @@ async def limit_request_body(req, handler):
             raise aiohttp.web.HTTPRequestEntityTooLarge(
                 limit, req.content_length)
     return await handler(req)
+
+
+async def metrics_listener_ctx(app, *, host, port, path):
+    """Serve the metrics endpoint on its own listener for the app's lifetime.
+
+    A bare application: no CORS, no request metrics, no database gate --
+    only the scrape route (still behind [metrics] token when one is set)."""
+    m_app = aiohttp.web.Application()
+    m_app["config"] = app["config"]
+    m_app.add_routes([aiohttp.web.get(path, metrics.metrics_handler)])
+    runner = aiohttp.web.AppRunner(m_app, access_log=None)
+    await runner.setup()
+    site = aiohttp.web.TCPSite(runner, host, port)
+    await site.start()
+    app["metrics_runner"] = runner
+    logging.info("Metrics served on %s:%d%s", host, port, path)
+    try:
+        yield
+    finally:
+        await runner.cleanup()
 
 
 def reload_config(app):
@@ -152,6 +205,9 @@ async def create_app(cfg):
     # conversion (matches the whisper microservice's 2 GiB limit).
     app = aiohttp.web.Application(
         client_max_size=cfg.get("client_max_size", 2 * 1024 ** 3),
+        # Never inflate request bodies in the HTTP parser; see
+        # reject_content_encoding (LP-10).
+        handler_args={"auto_decompress": False},
         middlewares=[
             metrics.metrics_middleware,
             assign_request_id,
@@ -159,6 +215,7 @@ async def create_app(cfg):
             add_cors_headers,
             health.require_db,
             close_db,
+            reject_content_encoding,
             limit_request_body,
         ])
 
@@ -200,12 +257,21 @@ async def create_app(cfg):
 
     # Prometheus metrics endpoint.  The path is configurable; defaults
     # to "/metrics".  When disabled the endpoint is simply not registered.
+    # With [metrics] port it is served ONLY on that separate listener (one
+    # the public ingress does not route to), not on the API port (LP-02).
     metrics_cfg = cfg.get("metrics", {})
-    if metrics_cfg.get("enabled", True):
-        metrics_path = metrics_cfg.get("path", "/metrics")
+    metrics_path = metrics_cfg.get("path", "/metrics")
+    metrics_enabled = metrics_cfg.get("enabled", True)
+    if metrics_enabled and "port" not in metrics_cfg:
         routes.append(aiohttp.web.get(metrics_path, metrics.metrics_handler))
 
     app.add_routes(routes)
+
+    # aiohttp announces its exact version in every response ("Python/3.12
+    # aiohttp/3.10.9"), which tells a scanner which CVEs to try.
+    async def hide_server_version(req, res):
+        res.headers["Server"] = "llmproxy"
+    app.on_response_prepare.append(hide_server_version)
 
     # The metrics middleware bounds its `path` label to the routes we actually
     # serve; derive that set from the router (not a hand-maintained list) so a
@@ -231,6 +297,11 @@ async def create_app(cfg):
                 "%s" % (bb_cfg["dir"], e)) from e
         app["billing_buffer"] = buffer
 
+    if metrics_enabled and "port" in metrics_cfg:
+        app.cleanup_ctx.append(functools.partial(metrics_listener_ctx,
+            host=metrics_cfg.get("host", "0.0.0.0"), port=metrics_cfg["port"],
+            path=metrics_path))
+
     await health.check_db(app)
     app.cleanup_ctx.append(health.monitor_ctx)
     if "billing_buffer" in app and cfg["db"]["uri"].startswith("mongodb://"):
@@ -240,9 +311,21 @@ async def create_app(cfg):
         connect=app["config"]["timeout_connect"],
         sock_read=app["config"]["timeout_read"],
     )
-    app["client"] = aiohttp.ClientSession(timeout=timeout)
+    # One session for all HTTP backends. A DummyCookieJar: a Set-Cookie from
+    # one backend response must never ride along on another client's request.
+    app["client"] = aiohttp.ClientSession(timeout=timeout,
+        cookie_jar=aiohttp.DummyCookieJar())
+    # Realtime WebSockets get their own pool (LP-11): a session holds its
+    # connection for as long as the client keeps the socket, and idle
+    # sessions of one key used to exhaust the shared 100-connection pool so
+    # every other client's HTTP request timed out with 504.
+    app["ws_client"] = aiohttp.ClientSession(timeout=timeout,
+        cookie_jar=aiohttp.DummyCookieJar(),
+        connector=aiohttp.TCPConnector(limit=cfg.get(
+            "realtime_max_sessions", realtime.MAX_SESSIONS_DEFAULT)))
     async def client_close(app):
         await app["client"].close()
+        await app["ws_client"].close()
     app.on_cleanup.append(client_close)
 
     # The Mongo client is process-global and its per-request close() is a no-op,

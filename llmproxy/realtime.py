@@ -55,6 +55,21 @@ DRAIN_GRACE = 2.0
 
 HEARTBEAT_DEFAULT = 30
 
+# How often a live session re-checks its API key (see _watch_key).
+REAUTH_INTERVAL = 1.0
+
+# A client that sends nothing for this long is disconnected (backend option
+# idle_timeout overrides it). Audio clients stream continuously, silence
+# included; an idle socket only pins a backend session.
+IDLE_TIMEOUT_DEFAULT = 300
+IDLE = "idle"
+IDLE_CLOSE = 1000
+
+# Sessions open at once, all realtime backends together (top-level option
+# realtime_max_sessions). They use their own connection pool, so they can no
+# longer starve the HTTP endpoints, but the proxy still bounds them.
+MAX_SESSIONS_DEFAULT = 100
+
 
 def _select_backend(req):
     """Pick the realtime backend for this handshake.
@@ -94,6 +109,10 @@ class UnbillableSegment(Exception):
     pass
 
 
+class KeyExpired(Exception):
+    pass
+
+
 def _billable_seconds(evt):
     usage = evt.get("usage")
     seconds = usage.get("seconds") if isinstance(usage, dict) else None
@@ -103,16 +122,60 @@ def _billable_seconds(evt):
     return seconds
 
 
-async def _forward_up(ws_client, ws_backend, expires_at=None):
-    """Client -> backend frames, verbatim."""
-    async for msg in ws_client:
-        if (expires_at is not None
-                and datetime.datetime.now(datetime.UTC) >= expires_at):
+class _KeyState:
+    """What the pumps know about the session's API key: its current expiry,
+    refreshed by _watch_key from the database (via the auth cache)."""
+
+    def __init__(self, user):
+        self.update(user)
+
+    def update(self, user):
+        expires_at = auth._normalize_expires(user.get("expires"))
+        self.expires_at = None if expires_at is auth._UNPARSEABLE \
+            else expires_at
+
+    def expired(self):
+        return (self.expires_at is not None
+            and datetime.datetime.now(datetime.UTC) >= self.expires_at)
+
+
+async def _forward_up(ws_client, ws_backend, key=None, idle_timeout=None):
+    """Client -> backend frames, verbatim.
+
+    Ends with KEY_EXPIRED before forwarding a frame once the key has
+    expired, and with IDLE when the client sent nothing for
+    ``idle_timeout`` seconds (an idle session still holds a backend
+    connection)."""
+    while True:
+        try:
+            msg = await ws_client.receive(timeout=idle_timeout)
+        except asyncio.TimeoutError:
+            return IDLE
+        if msg.type in (aiohttp.WSMsgType.CLOSE, aiohttp.WSMsgType.CLOSING,
+                aiohttp.WSMsgType.CLOSED):
+            return None
+        if key is not None and key.expired():
             return KEY_EXPIRED
         if msg.type == aiohttp.WSMsgType.TEXT:
             await ws_backend.send_str(msg.data)
         elif msg.type == aiohttp.WSMsgType.BINARY:
             await ws_backend.send_bytes(msg.data)
+
+
+async def _watch_key(f_req, user, key):
+    """Re-authorize the session's key every REAUTH_INTERVAL seconds.
+
+    The handshake is not the only check (LP-03): a key revoked with
+    ``llmproxyctl user update -e`` (and SIGHUP) ends a live session within
+    REAUTH_INTERVAL plus the auth cache TTL, also one that only receives."""
+    while True:
+        await asyncio.sleep(REAUTH_INTERVAL)
+        row = await auth.revalidate(f_req, user)
+        if row is None:
+            return KEY_EXPIRED
+        key.update(row)
+        if key.expired():
+            return KEY_EXPIRED
 
 
 async def _forward_down(ws_backend, ws_client, on_completed):
@@ -162,7 +225,7 @@ async def _connect_backend(req, b_name, b_cfg):
         # aiohttp 3.10 deprecates ws_connect(ssl=None): pass the switch
         # explicitly (True verifies, like the HTTP endpoints' default).
         ssl_verify = bool(b_cfg.get("verify_ssl", True))
-        ws_backend = await app["client"].ws_connect(
+        ws_backend = await app["ws_client"].ws_connect(
             b_url,
             headers={"Authorization": "Bearer %s" % b_cfg["token"]},
             heartbeat=b_cfg.get("heartbeat", HEARTBEAT_DEFAULT),
@@ -213,100 +276,138 @@ async def realtime(f_req):
     # and the per-user gauge span the WHOLE session: a 429 never opens the
     # backend connection.
     async with ratelimit.slot(f_req, user, b_name, b_cfg):
+        # A plain GET (no Upgrade) must not open and drop a backend session.
+        if not aiohttp.web.WebSocketResponse().can_prepare(f_req).ok:
+            raise errors.bad_request(f_req,
+                "This endpoint requires a WebSocket upgrade.")
+
+        # Bound the sessions open at once (LP-11): each holds a backend
+        # connection for as long as the client keeps the socket.
+        max_sessions = app["config"].get("realtime_max_sessions",
+            MAX_SESSIONS_DEFAULT)
+        if app.get("realtime_sessions", 0) >= max_sessions:
+            app.logger.warning("Realtime session limit (%d) reached; "
+                "request_id=%s", max_sessions, f_req["request_id"])
+            raise errors.json_error(f_req,
+                aiohttp.web.HTTPServiceUnavailable,
+                "Too many realtime sessions are open, try again later.",
+                openai_type="server_error",
+                anthropic_type="overloaded_error",
+                headers={"Retry-After": "5"})
+
         with metrics.track_user_request(user, b_name):
-            ws_backend = await _connect_backend(f_req, b_name, b_cfg)
+            app["realtime_sessions"] = app.get("realtime_sessions", 0) + 1
             try:
-                ws_client = aiohttp.web.WebSocketResponse()
-                # Transcript semantics come from the input audio (the Art.
-                # 50(2) no-substantial-alteration carve-out): header-only
-                # marking, and the 101 is the only header carrier a WS has.
-                ws_client.headers.update(provenance.headers(app["config"]))
-                await ws_client.prepare(f_req)
-
-                async def on_completed(evt):
-                    seconds = _billable_seconds(evt)
-                    if seconds is None:
-                        raise UnbillableSegment()
-                    # Bill FIRST, in the offline order (record, log,
-                    # metric): one ONEOFF event per completed segment,
-                    # the same product shape as /v1/audio/transcriptions
-                    # (Decimal keeps the fractional-seconds path
-                    # identical on Mongo).
-                    await billing.record(f_req, user, {
-                        "%s/%s/transcription" % (b_name, b_cfg["device"]):
-                            decimal.Decimal(str(seconds)),
-                    })
-                    # billing.record reuses the session's cached
-                    # connection (get_db); close_db closes it when the
-                    # session ends.
-                    app.logger.info(
-                        "Client used: %.3f s of %s (realtime)",
-                        float(seconds), b_name)
-                    # The metric is the hook's LAST side effect (as in
-                    # audio.py): "metered" always means "billed", so the
-                    # drain tests that poll this metric never race an
-                    # in-flight write against their teardown.
-                    metrics.AUDIO_SECONDS_TOTAL.labels(b_name).inc(
-                        float(seconds))
-
-                expires_at = auth._normalize_expires(user.get("expires"))
-                if expires_at is auth._UNPARSEABLE:
-                    expires_at = None
-                up = asyncio.create_task(
-                    _forward_up(ws_client, ws_backend, expires_at))
-                down = asyncio.create_task(
-                    _forward_down(ws_backend, ws_client, on_completed))
-                done, _ = await asyncio.wait({up, down},
-                    return_when=asyncio.FIRST_COMPLETED)
-
-                if down in done and isinstance(down.exception(),
-                        UnbillableSegment):
-                    app.logger.error(
-                        "Realtime backend %s sent a completed segment with "
-                        "no billable usage.seconds; request_id=%s",
-                        b_name, f_req["request_id"])
-                    await ws_client.close(code=INTERNAL_ERROR)
-                elif down in done:
-                    b_close = ws_backend.close_code
-                    code, level = _map_close_code(b_close)
-                    if level == "critical":
-                        app.logger.critical(
-                            "Realtime backend %s rejected the session "
-                            "(close code %d): check its token and model "
-                            "config; request_id=%s", b_name, b_close,
-                            f_req["request_id"])
-                    elif level == "error":
-                        app.logger.error(
-                            "Realtime backend %s closed the session with "
-                            "code %s; request_id=%s", b_name, b_close,
-                            f_req["request_id"])
-                    await ws_client.close(code=code)
-                else:
-                    # The client went first. Let the down pump drain the
-                    # backend's in-flight reply for the grace period (it is
-                    # the only reader, so nothing is lost), THEN close the
-                    # backend so it ends its session.
-                    expired = (up in done and up.exception() is None
-                        and up.result() == KEY_EXPIRED)
-                    if expired:
-                        app.logger.info("Realtime session ended: API key "
-                            "expired; request_id=%s", f_req["request_id"])
-                    await asyncio.wait({down}, timeout=DRAIN_GRACE)
-                    await ws_backend.close(code=ws_client.close_code or 1000)
-                    # Up can also end on a BACKEND error (its send failed)
-                    # with the client still connected: make sure the client
-                    # gets a close frame. When the disconnect was the
-                    # client's this is a no-op (aiohttp already closed it).
-                    await ws_client.close(
-                        code=KEY_EXPIRED if expired else INTERNAL_ERROR)
-                up.cancel()
-                try:
-                    await asyncio.wait_for(
-                        asyncio.gather(up, down, return_exceptions=True),
-                        DRAIN_TIMEOUT)
-                except asyncio.TimeoutError:
-                    down.cancel()
-                    await asyncio.gather(up, down, return_exceptions=True)
-                return ws_client
+                return await _session(f_req, user, b_name, b_cfg)
             finally:
-                await ws_backend.close()
+                app["realtime_sessions"] -= 1
+
+async def _session(f_req, user, b_name, b_cfg):
+    app = f_req.app
+    ws_backend = await _connect_backend(f_req, b_name, b_cfg)
+    try:
+        ws_client = aiohttp.web.WebSocketResponse()
+        # Transcript semantics come from the input audio (the Art. 50(2)
+        # no-substantial-alteration carve-out): header-only marking, and the
+        # 101 is the only header carrier a WS has.
+        ws_client.headers.update(provenance.headers(app["config"]))
+        await ws_client.prepare(f_req)
+
+        async def on_completed(evt):
+            seconds = _billable_seconds(evt)
+            if seconds is None:
+                raise UnbillableSegment()
+            # The key is re-checked before billing (and so before the
+            # segment is delivered): nothing is billed to, or delivered on,
+            # a key that expired since the last check.
+            if key.expired():
+                raise KeyExpired()
+            # Bill FIRST, in the offline order (record, log, metric): one
+            # ONEOFF event per completed segment, the same product shape as
+            # /v1/audio/transcriptions (Decimal keeps the fractional-seconds
+            # path identical on Mongo).
+            await billing.record(f_req, user, {
+                "%s/%s/transcription" % (b_name, b_cfg["device"]):
+                    decimal.Decimal(str(seconds)),
+            })
+            # billing.record reuses the session's cached connection
+            # (get_db); close_db closes it when the session ends.
+            app.logger.info("Client used: %.3f s of %s (realtime)",
+                float(seconds), b_name)
+            # The metric is the hook's LAST side effect (as in audio.py):
+            # "metered" always means "billed", so the drain tests that poll
+            # this metric never race an in-flight write against their
+            # teardown.
+            metrics.AUDIO_SECONDS_TOTAL.labels(b_name).inc(float(seconds))
+
+        key = _KeyState(user)
+        idle_timeout = b_cfg.get("idle_timeout", IDLE_TIMEOUT_DEFAULT)
+        up = asyncio.create_task(
+            _forward_up(ws_client, ws_backend, key, idle_timeout))
+        down = asyncio.create_task(
+            _forward_down(ws_backend, ws_client, on_completed))
+        watch = asyncio.create_task(_watch_key(f_req, user, key))
+        done, _ = await asyncio.wait({up, down, watch},
+            return_when=asyncio.FIRST_COMPLETED)
+
+        revoked = ((watch in done and watch.exception() is None
+                and watch.result() == KEY_EXPIRED)
+            or (up in done and up.exception() is None
+                and up.result() == KEY_EXPIRED)
+            or (down in done and isinstance(down.exception(), KeyExpired)))
+        idle = up in done and up.exception() is None and up.result() == IDLE
+
+        if revoked:
+            # No drain grace: nothing more may be billed to, or delivered
+            # on, a revoked or expired key.
+            app.logger.info("Realtime session ended: API key expired or "
+                "revoked; request_id=%s", f_req["request_id"])
+            down.cancel()
+            await ws_backend.close(code=1000)
+            await ws_client.close(code=KEY_EXPIRED)
+        elif down in done and isinstance(down.exception(), UnbillableSegment):
+            app.logger.error(
+                "Realtime backend %s sent a completed segment with no "
+                "billable usage.seconds; request_id=%s",
+                b_name, f_req["request_id"])
+            await ws_client.close(code=INTERNAL_ERROR)
+        elif down in done:
+            b_close = ws_backend.close_code
+            code, level = _map_close_code(b_close)
+            if level == "critical":
+                app.logger.critical(
+                    "Realtime backend %s rejected the session (close code "
+                    "%d): check its token and model config; request_id=%s",
+                    b_name, b_close, f_req["request_id"])
+            elif level == "error":
+                app.logger.error(
+                    "Realtime backend %s closed the session with code %s; "
+                    "request_id=%s", b_name, b_close, f_req["request_id"])
+            await ws_client.close(code=code)
+        else:
+            # The client went first (or idled out). Let the down pump drain
+            # the backend's in-flight reply for the grace period (it is the
+            # only reader, so nothing is lost), THEN close the backend so it
+            # ends its session.
+            if idle:
+                app.logger.info("Realtime session ended: client idle for "
+                    "%s s; request_id=%s", idle_timeout, f_req["request_id"])
+            await asyncio.wait({down}, timeout=DRAIN_GRACE)
+            await ws_backend.close(code=ws_client.close_code or 1000)
+            # Up can also end on a BACKEND error (its send failed) with the
+            # client still connected: make sure the client gets a close
+            # frame. When the disconnect was the client's this is a no-op
+            # (aiohttp already closed it).
+            await ws_client.close(code=IDLE_CLOSE if idle else INTERNAL_ERROR)
+        up.cancel()
+        watch.cancel()
+        try:
+            await asyncio.wait_for(
+                asyncio.gather(up, down, watch, return_exceptions=True),
+                DRAIN_TIMEOUT)
+        except asyncio.TimeoutError:
+            down.cancel()
+            await asyncio.gather(up, down, watch, return_exceptions=True)
+        return ws_client
+    finally:
+        await ws_backend.close()

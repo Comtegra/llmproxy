@@ -9,6 +9,10 @@ port = 8080
 timeout_connect = 5  # connection timeout
 timeout_read = 60  # response timeout (global default sock_read; override per-backend)
 
+# Realtime (WebSocket) sessions open at once, all realtime backends together.
+# They have their own connection pool; a handshake over the limit gets 503.
+#realtime_max_sessions = 100
+
 # Maximum accepted request body size in bytes. Default is 2 GiB so audio and
 # PDF uploads work; lower it if this proxy only serves text endpoints.
 #client_max_size = 2147483648
@@ -94,6 +98,18 @@ enabled = true
 # Path under which the metrics endpoint is served.
 path = "/metrics"
 
+# The metrics name every API key's owner and what they use right now, so
+# they must not be reachable by API clients. Do at least one of:
+#
+# Serve them on a separate listener (not on the API port) that the public
+# ingress does not route to. host defaults to 0.0.0.0.
+#port = 9090
+#host = "0.0.0.0"
+#
+# Require a bearer token from the scraper (scrapes without it get 404).
+# Prefer the LLMPROXY_METRICS_TOKEN env var over writing it here.
+#token = ""
+
 [db]
 
 # Database URI
@@ -170,6 +186,7 @@ uri = "sqlite://db.sqlite"
 #model = "meta-llama/Meta-Llama-3-8B-Instruct"  # optional, the real model id vLLM expects (overrides the client's "model"); also exposed as "model_repo" in /v1/models so clients can see which model we serve
 #max_model_len = 131072  # optional, real deployment context limit (prompt + completion tokens)
 #verify_ssl = true  # optional, set to false to skip certificate verification
+#cache_salt = false  # optional: per-API-key vLLM prefix cache (vLLM >= 0.9)
 #timeout = 300  # optional; RAISE for reasoning / extended-thinking models that can pause >timeout_read (60s) between tokens mid-stream, else the stream 504s and that turn is unbilled
 
 # Optional: per-model overrides for THIS backend. Precedence: per-model then
@@ -237,6 +254,8 @@ uri = "sqlite://db.sqlite"
 #type = "realtime"
 #model = "nvidia/parakeet-tdt-0.6b-v3"  # optional: the model id the backend expects
 #heartbeat = 30               # optional: WS keepalive ping to the backend, seconds
+#idle_timeout = 300           # optional: close a client that sent nothing this long, seconds
+#rate_limit = {concurrency = 4}  # optional: open sessions per API key
 #health_path = "v1/health"    # optional: the STT pod serves health under /v1
 
 # Example text-to-speech backend (/v1/audio/speech, GET /v1/audio/voices).

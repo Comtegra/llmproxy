@@ -52,6 +52,12 @@ def validate(cfg):
             if type(value) is not int or value <= 0:
                 raise ConfigError("%s must be a positive integer" % key)
 
+    if "realtime_max_sessions" in cfg:
+        value = cfg["realtime_max_sessions"]
+        if type(value) is not int or value <= 0:
+            raise ConfigError(
+                "realtime_max_sessions must be a positive integer")
+
     if "auth_cache_ttl" in cfg:
         value = cfg["auth_cache_ttl"]
         if type(value) is not int or value < 0:
@@ -71,6 +77,12 @@ def validate(cfg):
             if type(value) is not str or not value.strip():
                 raise ConfigError(
                     "provenance.generator must be a non-empty string")
+
+    _validate_metrics(cfg.get("metrics", {}))
+
+    # TLS needs both; one alone used to fall back to plain HTTP silently.
+    if bool(cfg.get("cert")) != bool(cfg.get("key")):
+        raise ConfigError("cert and key must be set together (TLS)")
 
     db = cfg.get("db", {})
     for key in ("startup_timeout", "health_interval"):
@@ -162,14 +174,16 @@ def validate(cfg):
             for key in ("token", "device"):
                 if type(meta.get(key)) is not str or not meta[key].strip():
                     raise ConfigError('Backend "%s" %s must be a non-empty string' % (name, key))
-            if "heartbeat" in meta:
-                # WS keepalive ping interval, seconds; guards long sessions
-                # against silent half-open connections.
-                value = meta["heartbeat"]
-                if type(value) not in (int, float) or not math.isfinite(value) \
-                        or value <= 0:
-                    raise ConfigError(
-                        'Backend "%s" heartbeat must be finite and positive' % name)
+            # heartbeat: WS keepalive ping interval, seconds; guards long
+            # sessions against silent half-open connections. idle_timeout:
+            # seconds without a client frame before the session is closed.
+            for key in ("heartbeat", "idle_timeout"):
+                if key in meta:
+                    value = meta[key]
+                    if type(value) not in (int, float) \
+                            or not math.isfinite(value) or value <= 0:
+                        raise ConfigError('Backend "%s" %s must be finite '
+                            'and positive' % (name, key))
         if "decision_limits" in meta:
             limits = meta["decision_limits"]
             if meta["type"] != "decision" or type(limits) is not dict:
@@ -179,6 +193,17 @@ def validate(cfg):
             for key, value in limits.items():
                 if type(value) is not int or value <= 0:
                     raise ConfigError('Backend "%s" decision_limits.%s must be a positive integer' % (name, key))
+
+        if "cache_salt" in meta:
+            # vLLM >= 0.9 accepts cache_salt on its OpenAI endpoints.
+            if type(meta["cache_salt"]) is not bool:
+                raise ConfigError('Backend "%s" cache_salt must be a boolean'
+                    % name)
+            if meta["cache_salt"] and (meta["type"] != "chat"
+                    or type(meta.get("token")) is not str
+                    or not meta["token"].strip()):
+                raise ConfigError('Backend "%s" cache_salt requires type chat '
+                    "and a token" % name)
 
         if "max_model_len" in meta:
             value = meta["max_model_len"]
@@ -212,6 +237,30 @@ def validate(cfg):
             reserve = meta.get("reasoning", {}).get("reserve_content_tokens")
             if reserve is not None and default is not None and reserve >= default:
                 raise ConfigError('Backend "%s" reserve must be below default budget' % name)
+
+
+METRICS_OPTIONS = ("enabled", "path", "token", "host", "port")
+
+
+def _validate_metrics(m):
+    if type(m) is not dict:
+        raise ConfigError("metrics must be a table")
+    if set(m) - set(METRICS_OPTIONS):
+        raise ConfigError("metrics contains unknown options: %s" %
+            ", ".join(sorted(set(m) - set(METRICS_OPTIONS))))
+    if "enabled" in m and type(m["enabled"]) is not bool:
+        raise ConfigError("metrics.enabled must be a boolean")
+    if "path" in m and (type(m["path"]) is not str
+            or not m["path"].startswith("/")):
+        raise ConfigError("metrics.path must be a string starting with /")
+    for key in ("token", "host"):
+        if key in m and (type(m[key]) is not str or not m[key].strip()):
+            raise ConfigError("metrics.%s must be a non-empty string" % key)
+    if "port" in m and (type(m["port"]) is not int
+            or not 0 < m["port"] < 65536):
+        raise ConfigError("metrics.port must be a port number")
+    if "host" in m and "port" not in m:
+        raise ConfigError("metrics.host requires metrics.port")
 
 
 def _validate_vision_models(models, backends):
@@ -335,6 +384,15 @@ def load(path=None, create=False):
             cfg["db"]["uri"] = db_uri
             print("Loaded database URI from the LLMPROXY_DB_URI env var",
                 file=sys.stderr)
+
+        # Like the DB URI, the scrape token is a secret and is better kept
+        # in the environment (a Kubernetes Secret) than in the config map.
+        if metrics_token := os.environ.get("LLMPROXY_METRICS_TOKEN"):
+            if "metrics" not in cfg:
+                cfg["metrics"] = {}
+            cfg["metrics"]["token"] = metrics_token
+            print("Loaded metrics token from the LLMPROXY_METRICS_TOKEN env "
+                "var", file=sys.stderr)
 
         validate(cfg)
 

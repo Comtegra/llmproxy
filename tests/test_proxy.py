@@ -384,6 +384,46 @@ class TestChat(LLMProxyAppTestCase):
             {"product": "mywhisper/none/transcription", "quantity": 12.5},
         ])
 
+    async def test_repeated_multipart_fields_rejected(self):
+        # LP-05: model=cheap&model=other routed and billed by the first copy
+        # while the backend received both.
+        cases = (
+            ("/v1/audio/transcriptions", "model", ["mywhisper", "mymarker"]),
+            ("/v1/audio/transcriptions", "file", None),
+            ("/v1/files/convert", "model", ["mymarker", "mymarker"]),
+            ("/v1/files/convert", "file", None),
+        )
+        for path, key, values in cases:
+            with self.subTest(path=path, key=key):
+                model = "mywhisper" if "audio" in path else "mymarker"
+                form = aiohttp.FormData()
+                for v in values or [model]:
+                    form.add_field("model", v)
+                for _ in range(2 if key == "file" else 1):
+                    form.add_field("file", b"RIFFfake", filename="a.wav",
+                        content_type="audio/wav")
+                before = len(self.backend.app["paths"])
+                async with self.client.post(path, data=form,
+                        headers={"Authorization": "Bearer mytoken"}) as res:
+                    self.assertEqual(res.status, 400)
+                    self.assertEqual((await res.json())["error"]["param"],
+                        key)
+                self.assertEqual(len(self.backend.app["paths"]), before)
+        self.assertListEqual(await self.get_events(), [])
+
+    async def test_transcription_stream_is_not_forwarded(self):
+        form = aiohttp.FormData()
+        form.add_field("model", "mywhisper")
+        form.add_field("stream", "true")
+        form.add_field("file", b"RIFFfake", filename="a.wav",
+            content_type="audio/wav")
+        async with self.client.post("/v1/audio/transcriptions", data=form,
+                headers={"Authorization": "Bearer mytoken"}) as res:
+            self.assertEqual(res.status, 200)
+        sent = self.backend.app["transcription_forms"][-1]
+        self.assertNotIn("stream", sent)
+        self.assertEqual(sent["model"], ["mywhisper"])
+
     async def test_file_convert_billing(self):
         form = aiohttp.FormData()
         form.add_field("model", "mymarker")
@@ -553,6 +593,40 @@ class TestChat(LLMProxyAppTestCase):
             self.assertEqual(res.status, 413)
 
         self.assertListEqual(await self.get_events(), [])
+
+    async def test_compressed_body_rejected_before_auth(self):
+        # LP-10: a small deflate body used to be inflated in full by the HTTP
+        # parser before auth or any size limit ran. Now the body is not
+        # decompressed at all and the request is refused with 415, also
+        # without an API key and on the upload routes.
+        import zlib
+        bomb = zlib.compress(b"{" + b" " * (8 * 1024 * 1024) + b"}", 9)
+        self.assertLess(len(bomb), 64 * 1024)
+        for path, token in (("/v1/chat/completions", "badtoken"),
+                ("/v1/chat/completions", "mytoken"),
+                ("/v1/audio/transcriptions", "mytoken")):
+            for encoding in ("deflate", "gzip", "br", "x-unknown"):
+                with self.subTest(path=path, token=token, encoding=encoding):
+                    req = self.client.request("POST", path,
+                        headers={"Authorization": "Bearer %s" % token,
+                            "Content-Type": "application/json",
+                            "Content-Encoding": encoding}, data=bomb)
+                    async with req as res:
+                        self.assertEqual(res.status, 415)
+
+        self.assertListEqual(await self.get_events(), [])
+
+    async def test_request_bodies_are_not_auto_decompressed(self):
+        self.assertIs(self.app._handler_args.get("auto_decompress"), False)
+
+    async def test_identity_encoding_accepted(self):
+        req = self.client.request("POST", "/v1/chat/completions",
+            headers={"Authorization": "Bearer mytoken",
+                "Content-Encoding": "identity"},
+            json={"model": "mymodel",
+                "messages": [{"role": "user", "content": "hi"}]})
+        async with req as res:
+            self.assertEqual(res.status, 200)
 
     @staticmethod
     def _multipart_form():
@@ -934,31 +1008,28 @@ class TestMalformedBody(LLMProxyAppTestCase):
                     self.assertEqual(msg,
                         "Malformed multipart/form-data body.")
 
-    async def test_body_not_matching_content_encoding_is_400(self):
-        # aiohttp decompresses by Content-Encoding and fails the read with
-        # RequestPayloadError when the body isn't actually compressed.
+    async def test_compressed_body_is_415_not_decoded(self):
+        # Request bodies are never decompressed (LP-10), so a Content-Encoding
+        # other than identity is refused up front with 415, whether or not
+        # the body really is compressed.
         form = (b'--xyz\r\nContent-Disposition: form-data; name="model"\r\n'
             b"\r\nmywhisper\r\n--xyz--\r\n")
         cases = [
             ("/v1/chat/completions", b'{"model": "mymodel"}',
-                "application/json", "Could not decode the request body."),
-            ("/v1/messages", b'{"model": "mymodel"}',
-                "application/json", "Could not decode the request body."),
+                "application/json"),
+            ("/v1/messages", b'{"model": "mymodel"}', "application/json"),
             ("/v1/audio/transcriptions", form,
-                "multipart/form-data; boundary=xyz",
-                "Malformed multipart/form-data body."),
-            ("/v1/files/convert", form,
-                "multipart/form-data; boundary=xyz",
-                "Malformed multipart/form-data body."),
+                "multipart/form-data; boundary=xyz"),
+            ("/v1/files/convert", form, "multipart/form-data; boundary=xyz"),
         ]
         for encoding in ("gzip", "deflate"):
-            for path, body, content_type, expected in cases:
+            for path, body, content_type in cases:
                 with self.subTest(encoding=encoding, path=path):
                     req = self.client.request("POST", path, data=body,
                         headers={**self.AUTH, "Content-Type": content_type,
                             "Content-Encoding": encoding})
-                    msg = await self._assert_400(req, path)
-                    self.assertEqual(msg, expected)
+                    async with req as res:
+                        self.assertEqual(res.status, 415)
 
     async def test_failed_multipart_releases_spooled_files(self):
         # The file part is spooled to a temp file before a later part fails
@@ -1548,6 +1619,151 @@ class TestMetrics(LLMProxyAppTestCase):
         self.assertFalse(
             any('path="/no/such/route"' in line for line in lines),
             "raw unknown path must not get its own series")
+
+
+class TestCacheSalt(LLMProxyAppTestCase):
+    """LP-06: per-key prefix-cache isolation via vLLM's cache_salt."""
+
+    async def _chat(self, token, extra=None):
+        body = {"model": "mymodel",
+            "messages": [{"role": "user", "content": "hi"}], **(extra or {})}
+        async with self.client.post("/v1/chat/completions", json=body,
+                headers={"Authorization": "Bearer %s" % token}) as res:
+            self.assertEqual(res.status, 200)
+        return self.backend.app["chat_bodies"][-1]
+
+    async def test_salt_per_key_and_not_client_controlled(self):
+        self.app["config"]["backends"]["mymodel"]["cache_salt"] = True
+        await self.insert_key("other", "otheruser")
+        a = await self._chat("mytoken", {"cache_salt": "victim-salt"})
+        b = await self._chat("other")
+        a2 = await self._chat("mytoken")
+        self.assertNotEqual(a["cache_salt"], "victim-salt")
+        self.assertNotEqual(a["cache_salt"], b["cache_salt"])
+        self.assertEqual(a["cache_salt"], a2["cache_salt"])
+        self.assertEqual(len(a["cache_salt"]), 64)
+
+    async def test_off_by_default(self):
+        self.assertNotIn("cache_salt", await self._chat("mytoken"))
+
+    def test_config(self):
+        base = {"url": "http://x", "token": "t", "type": "chat"}
+        config.validate({"backends": {"m": {**base, "cache_salt": True}}})
+        for bad in ({"cache_salt": "yes"},
+                {"cache_salt": True, "type": "embedding"},
+                {"cache_salt": True, "token": ""}):
+            with self.subTest(bad=bad), self.assertRaises(config.ConfigError):
+                config.validate({"backends": {"m": {**base, **bad}}})
+
+
+class TestMetricsExposure(LLMProxyAppTestCase):
+    """LP-02: /metrics names customers and their live activity."""
+
+    TOKEN = "scrape-secret"
+
+    async def get_application(self):
+        app = await super().get_application()
+        app["config"]["metrics"] = {"token": self.TOKEN}
+        return app
+
+    async def test_metrics_require_token(self):
+        for headers in ({}, {"Authorization": "Bearer wrong"},
+                {"Authorization": "Basic %s" % self.TOKEN},
+                {"Authorization": "Bearer mytoken"}):
+            with self.subTest(headers=headers):
+                async with self.client.get("/metrics", headers=headers) as res:
+                    self.assertEqual(res.status, 404)
+                    self.assertNotIn("llmproxy_", await res.text())
+
+        async with self.client.get("/metrics", headers={
+                "Authorization": "Bearer %s" % self.TOKEN}) as res:
+            self.assertEqual(res.status, 200)
+            self.assertIn("llmproxy_", await res.text())
+
+    async def test_metrics_have_no_cors(self):
+        async with self.client.get("/metrics", headers={
+                "Authorization": "Bearer %s" % self.TOKEN,
+                "Origin": "https://evil.example"}) as res:
+            self.assertEqual(res.status, 200)
+            self.assertNotIn("Access-Control-Allow-Origin", res.headers)
+
+    async def test_api_still_has_cors(self):
+        self.app["config"]["http_origin"] = "*"
+        async with self.client.get("/v1/models",
+                headers={"Authorization": "Bearer mytoken"}) as res:
+            self.assertEqual(res.headers.get("Access-Control-Allow-Origin"),
+                "*")
+
+    async def test_unknown_method_label_is_bounded(self):
+        async with self.client.request("PROPFIND", "/v1/models") as res:
+            pass
+        async with self.client.get("/metrics", headers={
+                "Authorization": "Bearer %s" % self.TOKEN}) as res:
+            text = await res.text()
+        self.assertNotIn('method="PROPFIND"', text)
+        self.assertIn('method="OTHER"', text)
+
+
+class TestMetricsSeparateListener(LLMProxyAppTestCase):
+    """With [metrics] port the API listener does not serve /metrics."""
+
+    async def get_application(self):
+        self.metrics_port = aiohttp.test_utils.unused_port()
+        orig = create_app
+
+        async def patched(cfg):
+            cfg["metrics"] = {"host": "127.0.0.1", "port": self.metrics_port}
+            return await orig(cfg)
+
+        with mock.patch("tests.test_proxy.create_app", patched):
+            return await super().get_application()
+
+    async def test_metrics_only_on_separate_port(self):
+        async with self.client.get("/metrics") as res:
+            self.assertEqual(res.status, 404)
+
+        async with aiohttp.ClientSession() as s:
+            async with s.get("http://127.0.0.1:%d/metrics" %
+                    self.metrics_port) as res:
+                self.assertEqual(res.status, 200)
+                self.assertIn("llmproxy_", await res.text())
+                self.assertNotIn("Access-Control-Allow-Origin", res.headers)
+
+
+class TestServerHeader(LLMProxyAppTestCase):
+    async def test_no_version_in_server_header(self):
+        for path in ("/v1/models", "/nope", "/metrics"):
+            with self.subTest(path=path):
+                async with self.client.get(path) as res:
+                    self.assertEqual(res.headers["Server"], "llmproxy")
+
+
+class TestHardeningConfig(unittest.TestCase):
+    def test_tls_needs_cert_and_key(self):
+        for cfg in ({"cert": "c.pem"}, {"key": "k.pem"}):
+            with self.subTest(cfg=cfg), self.assertRaises(config.ConfigError):
+                config.validate(cfg)
+        config.validate({"cert": "c.pem", "key": "k.pem"})
+
+
+class TestMetricsConfig(unittest.TestCase):
+    def test_validation(self):
+        for bad in ({"port": 0}, {"port": "9090"}, {"host": "0.0.0.0"},
+                {"token": ""}, {"token": 1}, {"path": "metrics"},
+                {"enabled": "yes"}, {"tokne": "x"}):
+            with self.subTest(bad=bad), self.assertRaises(config.ConfigError):
+                config.validate({"metrics": bad})
+        config.validate({"metrics": {"token": "t", "host": "::", "port": 9090,
+            "path": "/m", "enabled": True}})
+
+    def test_token_from_env(self):
+        with tempfile.NamedTemporaryFile("w", suffix=".toml") as f:
+            f.write("[metrics]\n")
+            f.flush()
+            with mock.patch.dict(os.environ,
+                    {"LLMPROXY_METRICS_TOKEN": "envtok"}):
+                cfg = config.load(f.name)
+        self.assertEqual(cfg["metrics"]["token"], "envtok")
 
 
 class TestRateLimit(LLMProxyAppTestCase):

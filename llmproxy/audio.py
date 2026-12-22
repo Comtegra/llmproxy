@@ -12,6 +12,9 @@ def force_verbose(body):
         raise aiohttp.web.HTTPUnprocessableEntity(
             text="response_format must be one of: json, verbose_json")
     body["response_format"] = "verbose_json"
+    # Billing reads `duration` from one JSON body; a backend asked to stream
+    # (SSE) does the work and then fails to bill. Streaming is not offered.
+    body.popall("stream", None)
 
 
 # Frontend related variables are prefixed with f_.

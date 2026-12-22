@@ -90,8 +90,26 @@ async def require_auth(req):
     if scheme != "Bearer":
         raise aiohttp.web.HTTPUnauthorized(text="Unsupported authorization scheme")
 
-    digest = hashlib.sha256(token.encode()).hexdigest()
+    return await _lookup(req, hashlib.sha256(token.encode()).hexdigest())
 
+
+async def revalidate(req, user):
+    """Re-check a key that already authenticated a long-lived session.
+
+    Returns the current row (its ``expires`` may have moved), or None once
+    the key is unknown, expired or revoked. Goes through the same cache as
+    require_auth, so it costs a database query at most once per
+    ``auth_cache_ttl`` and sees a SIGHUP flush at once. A database outage
+    does not end a live session: the row it started with is returned."""
+    try:
+        return await _lookup(req, user["secret"])
+    except aiohttp.web.HTTPUnauthorized:
+        return None
+    except aiohttp.web.HTTPServiceUnavailable:
+        return user
+
+
+async def _lookup(req, digest):
     ttl = req.app["config"].get("auth_cache_ttl", DEFAULT_CACHE_TTL)
     now = time.monotonic()
 
@@ -117,7 +135,7 @@ async def require_auth(req):
     # above the request never opens one.
     try:
         db = await get_db(req.app["config"]["db"]["uri"], req)
-        rows = await db.user_list(digest)
+        rows = await db.user_list(digest, exact=True)
     except DatabaseError as e:
         # Nothing has been sent to the client and no backend was called, so
         # rejecting this one request is safe; killing the worker would also
@@ -133,9 +151,21 @@ async def require_auth(req):
 
     row = rows[0]
 
+    # Expiry is checked here too, not only trusted from the query: the
+    # database filter is one implementation per backend (SQLite once compared
+    # it as text and let revoked keys through until midnight UTC), and this is
+    # the single place both the cached and the uncached path go through. A
+    # value that cannot be parsed fails closed.
+    expires_at = _normalize_expires(row.get("expires"))
+    if expires_at is _UNPARSEABLE:
+        req.app.logger.warning("API key %s has an unparseable expiry %r; "
+            "rejecting it", row.get("id"), row.get("expires"))
+        raise aiohttp.web.HTTPUnauthorized(text="Incorrect API key")
+    if expires_at is not None \
+            and expires_at <= datetime.datetime.now(datetime.UTC):
+        raise aiohttp.web.HTTPUnauthorized(text="Incorrect API key")
+
     if ttl > 0:
-        expires_at = _normalize_expires(row.get("expires"))
-        if expires_at is not _UNPARSEABLE:
-            _cache_put(digest, dict(row), expires_at, ttl, now)
+        _cache_put(digest, dict(row), expires_at, ttl, now)
 
     return row

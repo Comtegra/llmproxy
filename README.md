@@ -115,6 +115,14 @@ deployment in tokens (prompt plus completion). This value is exposed through
 limit. It should match the backend deployment setting (for example vLLM
 `--max-model-len`), not just the public model card.
 
+A `chat` backend may set `cache_salt = true` to isolate vLLM's prefix
+cache per API key: the proxy then sends `cache_salt` (an HMAC of the key id
+under the backend token) with every JSON request and overwrites any value
+the client sent. Without it, one key can tell whether another key recently
+sent the same prompt prefix (from `cached_tokens` or from latency). Needs
+vLLM 0.9 or newer; prefix sharing between different keys is lost, sharing
+within one key stays.
+
 A backend may also define `model`, the real model id (repo name, e.g.
 `meta-llama/Meta-Llama-3-8B-Instruct`) the backend expects in place of the
 client's `model` field. This is exposed through `/v1/models` as `model_repo` --
@@ -474,9 +482,12 @@ directions and adds the gateway around them:
   In session: a backend that rejects the proxy (close 1008, e.g. a wrong
   `token`) is a configuration fault — the client sees close 1011 and the
   log gets a CRITICAL naming the backend; the backend's session limit
-  (close 1013) passes through as 1013. A key that expires mid-session ends
-  it on the next client frame with close 1008 (that frame is not forwarded;
-  segments already in flight still drain and bill).
+  (close 1013) passes through as 1013. The API key is re-checked every
+  second during the session (through the auth cache): a key that expires or
+  is revoked mid-session (`llmproxyctl user update <hash> -e now`, then
+  SIGHUP) ends it with close 1008, also when the client only listens. Nothing
+  is forwarded or billed after that. A database outage does not end live
+  sessions.
 * **Usage metering and billing** — each
   `conversation.item.input_audio_transcription.completed` event is billed as
   its own ONEOFF event (`MODEL/DEVICE/transcription`, the same product shape
@@ -487,11 +498,17 @@ directions and adds the gateway around them:
   never committed is never billed. A completed event without a finite,
   positive `usage.seconds` is never forwarded unbilled: the session ends
   with close 1011 and an ERROR log (as offline transcription's 502).
-* **Timeouts** — the global `timeout_read` does not bound a session (the
-  backend enforces its own session/idle limits). `heartbeat` (default 30 s)
-  is the WebSocket keepalive to the backend. A disconnected client gets a
-  short drain grace (~2 s) so the backend's last reply is still metered,
-  then the backend session is closed.
+* **Timeouts and limits** — the global `timeout_read` does not bound a
+  session. A client that sends no frame for `idle_timeout` seconds (per
+  backend, default 300) is closed with 1000. `heartbeat` (default 30 s) is
+  the WebSocket keepalive to the backend. A disconnected client gets a short
+  drain grace (~2 s) so the backend's last reply is still metered, then the
+  backend session is closed. Sessions use their own connection pool, so they
+  cannot starve the HTTP endpoints; at most `realtime_max_sessions`
+  (top-level, default 100) are open at once, further handshakes get 503
+  with `Retry-After`. Bound sessions per API key with
+  `[backends.<name>.rate_limit] concurrency`. A request without the
+  WebSocket upgrade is a 400 and never opens a backend session.
 * **Provenance** — the 101 carries `X-AI-Generated` (transcripts derive from
   the input audio — the Art. 50(2) no-substantial-alteration carve-out — so
   marking is header-only, like on `/v1/audio/transcriptions`).
@@ -506,6 +523,7 @@ device = "a5000"           # billed product: parakeet-realtime/a5000/transcripti
 type = "realtime"
 model = "nvidia/parakeet-tdt-0.6b-v3"  # optional: the model id the backend expects
 heartbeat = 30             # optional: WS keepalive ping, seconds
+idle_timeout = 300         # optional: close a client silent this long, seconds
 health_path = "v1/health"  # optional: the STT pod serves health under /v1
 ```
 
@@ -530,7 +548,18 @@ Metrics are controlled by the `[metrics]` section in
 [metrics]
 enabled = true        # set to false to disable the /metrics endpoint
 path = "/metrics"     # path under which metrics are served
+port = 9090           # serve metrics on a separate listener, not the API port
+#host = "0.0.0.0"     # bind address of that listener (requires port)
+#token = "..."        # bearer token the scraper must send; else 404
 ```
+
+**Do not expose the metrics to API clients.** The `user` labels name every
+API key's owner and show who is using which model right now. Without `port`
+the endpoint shares the API listener, so anyone who can reach the API can
+read it unless the ingress blocks the path. Set `port` (and keep that port
+out of the public Service/Ingress), set a `token` (or the
+`LLMPROXY_METRICS_TOKEN` env var), or both. The endpoint never sends CORS
+headers. A scrape without the right token gets `404`.
 
 ### Available metrics
 
@@ -561,8 +590,11 @@ path = "/metrics"     # path under which metrics are served
 If you run Prometheus Operator (kube-prometheus-stack), the full path
 from deploy to Grafana is:
 
-1. **Deploy** the new llmproxy version — the `/metrics` endpoint is
-   active on port 8080 by default.
+1. **Deploy** the new llmproxy version with `[metrics] port = 9090` and
+   add a `metrics` port (9090) to the Service. Do not route that port from
+   the Ingress. With a `token`, store it in a Secret, pass it to the proxy
+   as `LLMPROXY_METRICS_TOKEN`, and reference the same Secret in the
+   ServiceMonitor's `authorization` (see the manifests).
 
 2. **Create a ServiceMonitor** so Prometheus Operator automatically
    starts scraping:
@@ -610,7 +642,7 @@ scrape_configs:
   - job_name: "llmproxy"
     metrics_path: /metrics
     static_configs:
-      - targets: ["llm-billing-proxy:8080"]
+      - targets: ["llm-billing-proxy:9090"]
 ```
 
 See [examples/prometheus-scrape.yml](examples/prometheus-scrape.yml) for
@@ -784,8 +816,9 @@ with an error, so a wrong URI still fails loudly. MongoDB clients use
 
 In Kubernetes, point the readiness probe and a startup probe at `/readyz`.
 Keep the startup probe window (`periodSeconds` x `failureThreshold`) longer
-than `db.startup_timeout`, and keep liveness on `/metrics` so a database
-outage never restarts the container.
+than `db.startup_timeout`, and keep liveness on `/metrics` (on the metrics
+port when `[metrics] port` is set; with a token, use a `tcpSocket` probe
+instead) so a database outage never restarts the container.
 
 ```toml
 [db]
