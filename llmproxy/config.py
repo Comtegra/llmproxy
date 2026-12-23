@@ -186,6 +186,12 @@ def validate(cfg):
             for key in ("token", "device"):
                 if type(meta.get(key)) is not str or not meta[key].strip():
                     raise ConfigError('Backend "%s" %s must be a non-empty string' % (name, key))
+            # Languages a voice sample may be asked in (speech.voices).
+            langs = meta.get("languages")
+            if langs is not None and (type(langs) is not list or not langs
+                    or not all(type(x) is str and x for x in langs)):
+                raise ConfigError('Backend "%s" languages must be a '
+                    'non-empty list of language codes' % name)
         if meta["type"] == "conversion":
             # Besides authenticating the proxy to the backend, the token keys
             # the signature of background conversion ids (conversion_id.py):

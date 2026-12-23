@@ -511,9 +511,15 @@ The voice routes need no API key and are forwarded to the backend:
 `preview_url` is rewritten to the proxy's route. Samples are synthesized once
 and cached by the backend, so the open routes cost no GPU time per call.
 `format` must be `wav`, `flac` or `ogg` and `lang` a language code (`en`,
-`pt-BR`), otherwise the answer is `400`. At most `voices_max_in_flight`
-(top-level, default 16, `0` = no limit) voice requests are in flight at
-once, from all clients together; further ones get `503` with `Retry-After`.
+`pt-BR`), or one of the backend's `languages` when that list is set,
+otherwise the answer is `400`. Set `languages`: without it any well-formed
+code reaches the backend, which synthesizes and caches a sample per code
+it accepts. At most `voices_max_in_flight` (top-level, default 16, `0` = no
+limit) voice requests are in flight at once, from all clients together;
+further ones get `503` with `Retry-After`. The voice list and single voices
+are kept by the proxy for 60 seconds and served without taking a slot, so
+they stay available while the slots are busy; a sample holds its slot
+until the client has it, for at most 30 seconds.
 
 ```toml
 [backends.supertonic]
@@ -522,6 +528,10 @@ token = "APP_TOKEN"        # the backend's endpoint key (bearer)
 device = "a5000"           # billed product: supertonic/a5000/speak
 type = "speech"
 model = "supertonic-3"     # the model id the backend expects
+# sample languages accepted on the open preview route (supertonic-3)
+languages = ["en", "ko", "ja", "ar", "bg", "cs", "da", "de", "el", "es", "et",
+  "fi", "fr", "hi", "hr", "hu", "id", "it", "lt", "lv", "nl", "pl", "pt", "ro",
+  "ru", "sk", "sl", "sv", "tr", "uk", "vi"]
 timeout = 120
 health_path = "v1/health"
 ```
