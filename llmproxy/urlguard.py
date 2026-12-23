@@ -221,30 +221,63 @@ MEDIA_KEYS = ("image_url", "audio_url", "video_url", "file_url", "server_url")
 MEDIA_ROOTS = ("messages", "input", "tools", "mcp_servers")
 
 
+# How much of a client-chosen field name, and of the whole path, goes into
+# the ``param`` of a refusal.
+_PARAM_KEY_MAX = 64
+_PARAM_MAX = 200
+
+
+def _param(path):
+    """The ``param`` text for a path node: ``messages[0].content[1].url``.
+
+    A node is ``(parent, key)``: ``key`` is a field name or a list index.
+    The text is built only for a refused URL, and every field name in it
+    is cut, so a body with long field names costs no memory per element.
+    """
+    keys = []
+    while path is not None:
+        path, key = path
+        keys.append(key)
+    out = ""
+    for key in reversed(keys):
+        if isinstance(key, int):
+            out += "[%d]" % key
+        else:
+            if len(key) > _PARAM_KEY_MAX:
+                key = key[:_PARAM_KEY_MAX] + "..."
+            out += "." + key if out else key
+        if len(out) > _PARAM_MAX:
+            return out[:_PARAM_MAX] + "..."
+    return out
+
+
 def _media_urls(body):
-    """Yield (param, url) for every URL a chat-type backend may fetch."""
-    stack = [(root, body[root]) for root in MEDIA_ROOTS if root in body]
+    """Yield (path, url) for every URL a chat-type backend may fetch; see
+    _param for the path. Paths share their parents, so a deep or wide body
+    with long field names takes no more memory than the body itself."""
+    stack = [((None, root), body[root]) for root in MEDIA_ROOTS
+        if root in body]
     while stack:
         path, node = stack.pop()
         if isinstance(node, dict):
             for key in MEDIA_KEYS:
                 value = node.get(key)
                 if isinstance(value, str):
-                    yield "%s.%s" % (path, key), value
+                    yield (path, key), value
                 elif isinstance(value, dict) \
                         and isinstance(value.get("url"), str):
-                    yield "%s.%s.url" % (path, key), value["url"]
+                    yield ((path, key), "url"), value["url"]
             # Anthropic image/document source {"type": "url", "url": ...}
             # and mcp_servers entries.
             if node.get("type") == "url" and isinstance(node.get("url"), str):
-                yield path + ".url", node["url"]
+                yield (path, "url"), node["url"]
             for key, value in node.items():
                 if isinstance(value, (dict, list)):
-                    stack.append(("%s.%s" % (path, key), value))
+                    stack.append(((path, key), value))
         elif isinstance(node, list):
             for i, value in enumerate(node):
                 if isinstance(value, (dict, list)):
-                    stack.append(("%s[%d]" % (path, i), value))
+                    stack.append(((path, i), value))
 
 
 def check_media(f_req, body):
@@ -252,11 +285,11 @@ def check_media(f_req, body):
     media URLs to internal hosts; ``data:`` URLs pass."""
     if not enabled(f_req.app):
         return
-    for param, url in _media_urls(body):
+    for path, url in _media_urls(body):
         try:
             check_url(url, allow_data=True)
         except Refused as e:
-            raise refuse(f_req, param, e) from None
+            raise refuse(f_req, _param(path), e) from None
 
 
 def media_transform(f_req, then=None):

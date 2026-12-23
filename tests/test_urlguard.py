@@ -1,5 +1,6 @@
 """Tests for llmproxy.urlguard: client URLs to internal hosts are refused."""
 
+import tracemalloc
 import unittest
 
 from llmproxy import config, urlguard
@@ -88,6 +89,28 @@ class TestCheckUrl(unittest.TestCase):
         urlguard.check_url("DATA:audio/wav;base64,AAAA", allow_data=True)
 
 
+class TestMediaUrlPaths(unittest.TestCase):
+    def test_long_field_names_cost_no_memory_per_element(self):
+        # One 20 000-character field name over 6500 empty elements: when
+        # every element carried its own copy of the path, this took about
+        # 1 GB.
+        body = {"messages": [{"k" * 20000: [{} for _ in range(6500)]}]}
+        tracemalloc.start()
+        try:
+            self.assertEqual(list(urlguard._media_urls(body)), [])
+            _, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        self.assertLess(peak, 10 * 1024 * 1024)
+
+    def test_param_is_cut(self):
+        path = (((((None, "messages"), 0), "k" * 20000), 3), "image_url")
+        param = urlguard._param(path)
+        self.assertLessEqual(len(param), 210)
+        self.assertTrue(param.startswith("messages[0]." + "k" * 64 + "..."))
+        self.assertEqual(urlguard._param(((None, "input"), 2)), "input[2]")
+
+
 class TestSecurityConfig(unittest.TestCase):
     def test_block_internal_urls_must_be_bool(self):
         config.validate({"security": {"block_internal_urls": False}})
@@ -158,6 +181,15 @@ class TestMediaUrls(LLMProxyAppTestCase):
         self.assertNotIn("/v1/responses", self.backend.app["paths"])
         self.assertNotIn("/v1/messages", self.backend.app["paths"])
         self.assertListEqual(await self.get_events(), [])
+
+    async def test_refusal_under_a_long_field_has_a_short_param(self):
+        body = {"model": "mymodel", "messages": [{"role": "user",
+            "content": [{"type": "text", "text": "x"}],
+            "k" * 20000: [{"image_url": self.BAD}]}]}
+        status, data = await self.post("/v1/chat/completions", body)
+        self.assertEqual(status, 400)
+        self.assertLessEqual(len(data["error"]["param"]), 210)
+        self.assertTrue(data["error"]["param"].startswith("messages[0].kkk"))
 
     async def test_embeddings_messages_are_checked(self):
         # vLLM multimodal embeddings take chat-style messages with images.
