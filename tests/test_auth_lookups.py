@@ -170,6 +170,24 @@ class TestAuthLookups(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(aiohttp.web.HTTPUnauthorized):
                 await auth.require_auth(_Req(app, "bad-y"))
 
+    async def test_revalidate_skips_the_slots(self):
+        # LP3-05: a flood of failing logins holding every slot must not keep
+        # a revoked key's realtime session alive (no slot used to read as a
+        # database outage, which keeps the session).
+        fake = _BlockingDb([])
+        app = self._app(ttl=0, limit=1)
+        user = {"id": "u1", "secret": "revoked-digest"}
+        with self._patch(fake), \
+                unittest.mock.patch.object(auth, "LOOKUP_SLOT_WAIT", 0.05):
+            held = asyncio.create_task(auth.require_auth(_Req(app, "bad")))
+            await self._settle()
+            check = asyncio.create_task(auth.revalidate(_Req(app, "x"), user))
+            await self._settle()
+            self.assertEqual(fake.calls, 2)  # went past the full slots
+            fake.release.set()
+            self.assertIsNone(await check)
+            await asyncio.gather(held, return_exceptions=True)
+
     async def test_waiting_lookup_gets_a_freed_slot(self):
         fake = _BlockingDb([_row()])
         app = self._app(limit=1)
