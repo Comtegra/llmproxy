@@ -1,5 +1,6 @@
 """Tests for llmproxy.urlguard: client URLs to internal hosts are refused."""
 
+import time
 import tracemalloc
 import unittest
 
@@ -87,6 +88,37 @@ class TestCheckUrl(unittest.TestCase):
     def test_data_urls_only_when_allowed(self):
         urlguard.check_url("data:image/png;base64,AAAA", allow_data=True)
         urlguard.check_url("DATA:audio/wav;base64,AAAA", allow_data=True)
+
+
+class TestLongHosts(unittest.TestCase):
+    """idna 3.11 (Alpine 3.23) takes time quadratic in the length of a
+    non-ASCII label; a long host must be refused before it gets there (run
+    this in the image the Dockerfile builds: newer idna is fast anyway)."""
+
+    def assert_refused_fast(self, url):
+        start = time.monotonic()
+        with self.assertRaises(urlguard.Refused):
+            urlguard.check_url(url)
+        self.assertLess(time.monotonic() - start, 0.1)
+
+    def test_long_non_ascii_label_is_refused_fast(self):
+        label = "".join(chr(0x4e00 + i) for i in range(5000))
+        self.assert_refused_fast("http://example." + label + "/")
+        self.assert_refused_fast("http://" + label + "/")
+        self.assert_refused_fast("http://a." + "é" * 1000 + "/")
+
+    def test_long_hosts_are_refused(self):
+        for host in ("a" * 64 + "." + "b" * 64, "a." * 130 + "com",
+                "x" * 2000, "%61" * 2000 + ".com", "a." + "é" * 64):
+            with self.subTest(host=host[:20]):
+                self.assert_refused_fast("http://%s/" % host)
+
+    def test_normal_idn_hosts_pass(self):
+        for url in ("https://bücher.de/", "https://пример.рф/",
+                "https://例え.テスト.jp/", "https://" + "a" * 63 + ".com/",
+                "https://" + "a." * 120 + "com/"):
+            with self.subTest(url=url):
+                urlguard.check_url(url)
 
 
 class TestMediaUrlPaths(unittest.TestCase):
@@ -190,6 +222,14 @@ class TestMediaUrls(LLMProxyAppTestCase):
         self.assertEqual(status, 400)
         self.assertLessEqual(len(data["error"]["param"]), 210)
         self.assertTrue(data["error"]["param"].startswith("messages[0].kkk"))
+
+    async def test_too_many_urls_are_refused(self):
+        part = {"type": "image_url", "image_url": {"url": "data:,x"}}
+        body = {"model": "mymodel", "messages": [{"role": "user",
+            "content": [part] * (urlguard.MAX_URLS + 1)}]}
+        status, _ = await self.post("/v1/chat/completions", body)
+        self.assertEqual(status, 400)
+        self.assertNotIn("/v1/chat/completions", self.backend.app["paths"])
 
     async def test_embeddings_messages_are_checked(self):
         # vLLM multimodal embeddings take chat-style messages with images.

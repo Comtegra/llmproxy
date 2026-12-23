@@ -128,7 +128,11 @@ def check_urls(f_req, body):
     urlguard)."""
     if not urlguard.enabled(f_req.app):
         return
-    for param, url in _fetched_urls(body):
+    for count, (param, url) in enumerate(_fetched_urls(body), 1):
+        if count > urlguard.MAX_URLS:
+            raise errors.bad_request(f_req,
+                "Too many URLs in the request (at most %d)."
+                % urlguard.MAX_URLS, param="urls")
         if not isinstance(url, str):
             raise errors.bad_request(f_req,
                 "%r must be a URL string." % param, param=param)

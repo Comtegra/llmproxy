@@ -64,6 +64,17 @@ _SCHEME = re.compile(r"([A-Za-z][A-Za-z0-9+.\-]*):")
 _FIRECRAWL_PROTOCOL = re.compile(r"[^.:]+://")
 
 
+# Longest host read at all (as idna 3.13+ does) and longest name a DNS
+# lookup takes. idna 3.11 (Alpine 3.23) has no limit of its own, and
+# encoding one long non-ASCII label takes time quadratic in its length,
+# which would stall the event loop.
+_HOST_MAX = 1024
+_NAME_MAX = 253
+_LABEL_MAX = 63
+# Most URLs one request may carry: each one costs a check.
+MAX_URLS = 1000
+
+
 class Refused(ValueError):
     """A URL the proxy does not forward; the message says why."""
 
@@ -129,8 +140,14 @@ def _check_ip(ip):
 
 def check_host(host):
     """Raise Refused unless ``host`` (as a URL parser hands it out) is public."""
+    if len(host) > _HOST_MAX * 3:  # %XX escapes
+        raise Refused("its host is too long")
     host = urllib.parse.unquote(host)
+    if len(host) > _HOST_MAX:
+        raise Refused("its host is too long")
     host = unicodedata.normalize("NFKC", host).translate(_DOTS).lower()
+    if len(host) > _HOST_MAX:
+        raise Refused("its host is too long")
     if host.startswith("[") or ":" in host:
         inner = host[1:-1] if host.startswith("[") and host.endswith("]") \
             else host
@@ -148,6 +165,8 @@ def check_host(host):
         raise Refused("its host is not valid") from None
     if host.endswith("."):
         host = host[:-1]
+    if len(host) > _NAME_MAX:
+        raise Refused("its host is too long")
     if not host or not _HOST_CHARS.fullmatch(host):
         raise Refused("its host is not valid")
     parts = host.split(".")
@@ -157,6 +176,8 @@ def check_host(host):
             or host.endswith(_INTERNAL_SUFFIXES):
         raise Refused("its host is an internal name")
     tld = parts[-1]
+    if len(tld) > _LABEL_MAX:
+        raise Refused("its host is not valid")
     if not tld.isascii():
         try:
             tld = idna.encode(tld).decode("ascii")
@@ -285,7 +306,12 @@ def check_media(f_req, body):
     media URLs to internal hosts; ``data:`` URLs pass."""
     if not enabled(f_req.app):
         return
+    count = 0
     for path, url in _media_urls(body):
+        count += 1
+        if count > MAX_URLS:
+            raise errors.bad_request(f_req,
+                "Too many URLs in the request (at most %d)." % MAX_URLS)
         try:
             check_url(url, allow_data=True)
         except Refused as e:
