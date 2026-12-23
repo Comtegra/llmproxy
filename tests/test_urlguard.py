@@ -153,6 +153,31 @@ class TestSecurityConfig(unittest.TestCase):
                     config.validate({"security": security})
 
 
+    def test_internal_tlds(self):
+        cfg = {"security": {"internal_tlds": ["Prod", "dev"]}}
+        config.validate(cfg)
+        self.assertEqual(cfg["security"]["internal_tlds"], ["prod", "dev"])
+        for names in ("prod", ["a.b"], [""], [1]):
+            with self.subTest(names=names):
+                with self.assertRaises(config.ConfigError):
+                    config.validate({"security": {"internal_tlds": names}})
+
+
+class TestInternalTlds(unittest.TestCase):
+    def test_listed_tlds_are_refused(self):
+        # A namespace named like a public TLD: the short name passes the
+        # TLD rule, so it has to be listed.
+        urlguard.check_url("http://api.prod/")
+        internal = frozenset({"prod"})
+        for url in ("http://api.prod/", "http://api.PROD:80/x",
+                "http://api.prod./", "api.prod/x"):
+            with self.subTest(url=url):
+                with self.assertRaises(urlguard.Refused):
+                    urlguard.check_url(url, default_scheme="http",
+                        internal=internal)
+        urlguard.check_url("https://example.com/", internal=internal)
+
+
 class TestMediaUrls(LLMProxyAppTestCase):
     """Chat-type endpoints refuse media URLs the backend would fetch from an
     internal host (vLLM downloads image_url/audio_url/video_url)."""
@@ -230,6 +255,14 @@ class TestMediaUrls(LLMProxyAppTestCase):
         status, _ = await self.post("/v1/chat/completions", body)
         self.assertEqual(status, 400)
         self.assertNotIn("/v1/chat/completions", self.backend.app["paths"])
+
+    async def test_internal_tlds_from_config(self):
+        self.app["config"]["security"] = {"internal_tlds": ["prod"]}
+        status, data = await self.post("/v1/chat/completions",
+            self.chat({"type": "image_url",
+                "image_url": {"url": "http://api.prod/x.png"}}))
+        self.assertEqual(status, 400)
+        self.assertIn("internal name", data["error"]["message"])
 
     async def test_embeddings_messages_are_checked(self):
         # vLLM multimodal embeddings take chat-style messages with images.

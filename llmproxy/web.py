@@ -128,6 +128,7 @@ def check_urls(f_req, body):
     urlguard)."""
     if not urlguard.enabled(f_req.app):
         return
+    internal = urlguard.internal_tlds(f_req.app)
     for count, (param, url) in enumerate(_fetched_urls(body), 1):
         if count > urlguard.MAX_URLS:
             raise errors.bad_request(f_req,
@@ -137,7 +138,8 @@ def check_urls(f_req, body):
             raise errors.bad_request(f_req,
                 "%r must be a URL string." % param, param=param)
         try:
-            urlguard.check_url(url, default_scheme="http")
+            urlguard.check_url(url, default_scheme="http",
+                internal=internal)
         except urlguard.Refused as e:
             raise urlguard.refuse(f_req, param, e) from None
 

@@ -15,7 +15,9 @@ dot, ``*.local``, ``*.internal``, ``*.svc``, ... and any name whose last
 label is not a top-level domain of the public root zone. That last rule
 covers the Kubernetes short forms (``kubernetes.default``,
 ``<service>.<namespace>``) that the pods' DNS search list completes to
-cluster services. The host is read after UTS 46 mapping, as URL parsers
+cluster services -- except for a namespace named like a public top-level
+domain (``prod``, ``dev``, ``app``, ...): list those in ``[security]
+internal_tlds``. The host is read after UTS 46 mapping, as URL parsers
 do, so invisible characters (soft hyphen, zero-width space) cannot hide an
 IP address.
 
@@ -83,6 +85,12 @@ def enabled(app):
     return app["config"].get("security", {}).get("block_internal_urls", True)
 
 
+def internal_tlds(app):
+    """Last labels refused although public ([security] internal_tlds)."""
+    return frozenset(app["config"].get("security", {}).get("internal_tlds",
+        ()))
+
+
 def _ipv4_number(part):
     """One part of an IPv4 address the WHATWG way (0x hex, 0 octal)."""
     if part[:2] in ("0x", "0X"):
@@ -138,8 +146,10 @@ def _check_ip(ip):
         raise Refused("its host is not a public address")
 
 
-def check_host(host):
-    """Raise Refused unless ``host`` (as a URL parser hands it out) is public."""
+def check_host(host, internal=frozenset()):
+    """Raise Refused unless ``host`` (as a URL parser hands it out) is public.
+
+    ``internal``: last labels to refuse although they are public TLDs."""
     if len(host) > _HOST_MAX * 3:  # %XX escapes
         raise Refused("its host is too long")
     host = urllib.parse.unquote(host)
@@ -185,6 +195,8 @@ def check_host(host):
             raise Refused("its host is not valid") from None
     if tld not in tlds.TLDS:
         raise Refused("its host is not under a public top-level domain")
+    if tld in internal or parts[-1] in internal:
+        raise Refused("its host is an internal name")
 
 
 def _whatwg_host(rest):
@@ -203,11 +215,13 @@ def _whatwg_host(rest):
     return hostport.partition(":")[0]
 
 
-def check_url(url, *, default_scheme=None, allow_data=False):
+def check_url(url, *, default_scheme=None, allow_data=False,
+        internal=frozenset()):
     """Raise Refused unless ``url`` is an http(s) URL to a public host.
 
     ``default_scheme`` is prefixed to a URL without one (Firecrawl's
-    reading); ``allow_data`` lets ``data:`` URLs (inline media) through.
+    reading); ``allow_data`` lets ``data:`` URLs (inline media) through;
+    ``internal`` is passed to check_host.
     """
     # What WHATWG parsers drop before parsing.
     url = re.sub(r"[\t\n\r]", "", url.strip("".join(map(chr, range(33)))))
@@ -226,7 +240,7 @@ def check_url(url, *, default_scheme=None, allow_data=False):
     hosts = {_whatwg_host(url[m.end():])}
     hosts.add(py_host or "")
     for host in hosts:
-        check_host(host)
+        check_host(host, internal)
 
 
 def refuse(f_req, param, reason):
@@ -306,6 +320,7 @@ def check_media(f_req, body):
     media URLs to internal hosts; ``data:`` URLs pass."""
     if not enabled(f_req.app):
         return
+    internal = internal_tlds(f_req.app)
     count = 0
     for path, url in _media_urls(body):
         count += 1
@@ -313,7 +328,7 @@ def check_media(f_req, body):
             raise errors.bad_request(f_req,
                 "Too many URLs in the request (at most %d)." % MAX_URLS)
         try:
-            check_url(url, allow_data=True)
+            check_url(url, allow_data=True, internal=internal)
         except Refused as e:
             raise refuse(f_req, _param(path), e) from None
 

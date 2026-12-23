@@ -466,7 +466,10 @@ forms, IPv6 also IPv4-mapped) and internal names (`localhost`, names without
 a dot, `*.local`, `*.internal`, `*.svc`, `*.cluster.local`, ..., and any
 name whose last label is not a top-level domain of the public root zone, which
 covers Kubernetes short names such as `kubernetes.default` or
-`<service>.<namespace>`). The host is read after UTS 46 mapping, like URL
+`<service>.<namespace>`). A namespace named like a public top-level domain
+(`prod`, `dev`, `app`, `web`, `data`, ...) is not covered by that rule: list
+such namespaces in `[security] internal_tlds` (e.g. `["prod"]`), and hosts
+ending in them are refused too. The host is read after UTS 46 mapping, like URL
 parsers do, so invisible characters cannot hide an IP address. It does not
 resolve DNS, so a public name pointing at an internal address, a redirect and
 the links a crawl follows must be stopped by the Firecrawl pods' egress
