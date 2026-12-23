@@ -54,7 +54,18 @@ an `http(s)` URL to a public host, by the same rules as the
 [web endpoints](#web-search-and-scraping-v1web). Names that resolve to
 internal addresses and redirects are for the backends' egress policy (for
 vLLM also `--allowed-media-domains`). `[security] block_internal_urls =
-false` turns the check off.
+false` turns the check off. With the check on, a request may carry at most
+1000 such URLs (web endpoints: `urls` entries), and a host longer than 1024
+characters, a name longer than 253 or a last label longer than 63 is refused.
+
+On `/v1/responses` the backend copies some request fields into the final
+event, the one that carries the usage, so the proxy refuses with `400`
+oversized ones: `metadata` (at most 16 string values, keys up to 64 and
+values up to 512 characters) and `user`, `prompt_cache_key` and
+`safety_identifier` (up to 512 characters). If a stream is still cut off
+by `max_sse_event_bytes` (top-level, default 16 MiB per event) after the
+answer went out, the request is billed an estimate (request body and the
+deltas sent, at 4 bytes per token) and logged as an error with the key id.
 
 ### Rate limits and the backend pool
 
