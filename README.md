@@ -54,7 +54,18 @@ an `http(s)` URL to a public host, by the same rules as the
 [web endpoints](#web-search-and-scraping-v1web). Names that resolve to
 internal addresses and redirects are for the backends' egress policy (for
 vLLM also `--allowed-media-domains`). `[security] block_internal_urls =
-false` turns the check off.
+false` turns the check off. With the check on, a request may carry at most
+1000 such URLs (web endpoints: `urls` entries), and a host longer than 1024
+characters, a name longer than 253 or a last label longer than 63 is refused.
+
+On `/v1/responses` the backend copies some request fields into the final
+event, the one that carries the usage, so the proxy refuses with `400`
+oversized ones: `metadata` (at most 16 string values, keys up to 64 and
+values up to 512 characters) and `user`, `prompt_cache_key` and
+`safety_identifier` (up to 512 characters). If a stream is still cut off
+by `max_sse_event_bytes` (top-level, default 16 MiB per event) after the
+answer went out, the request is billed an estimate (request body and the
+deltas sent, at 4 bytes per token) and logged as an error with the key id.
 
 ### Rate limits and the backend pool
 
@@ -455,7 +466,10 @@ forms, IPv6 also IPv4-mapped) and internal names (`localhost`, names without
 a dot, `*.local`, `*.internal`, `*.svc`, `*.cluster.local`, ..., and any
 name whose last label is not a top-level domain of the public root zone, which
 covers Kubernetes short names such as `kubernetes.default` or
-`<service>.<namespace>`). The host is read after UTS 46 mapping, like URL
+`<service>.<namespace>`). A namespace named like a public top-level domain
+(`prod`, `dev`, `app`, `web`, `data`, ...) is not covered by that rule: list
+such namespaces in `[security] internal_tlds` (e.g. `["prod"]`), and hosts
+ending in them are refused too. The host is read after UTS 46 mapping, like URL
 parsers do, so invisible characters cannot hide an IP address. It does not
 resolve DNS, so a public name pointing at an internal address, a redirect and
 the links a crawl follows must be stopped by the Firecrawl pods' egress
@@ -497,9 +511,15 @@ The voice routes need no API key and are forwarded to the backend:
 `preview_url` is rewritten to the proxy's route. Samples are synthesized once
 and cached by the backend, so the open routes cost no GPU time per call.
 `format` must be `wav`, `flac` or `ogg` and `lang` a language code (`en`,
-`pt-BR`), otherwise the answer is `400`. At most `voices_max_in_flight`
-(top-level, default 16, `0` = no limit) voice requests are in flight at
-once, from all clients together; further ones get `503` with `Retry-After`.
+`pt-BR`), or one of the backend's `languages` when that list is set,
+otherwise the answer is `400`. Set `languages`: without it any well-formed
+code reaches the backend, which synthesizes and caches a sample per code
+it accepts. At most `voices_max_in_flight` (top-level, default 16, `0` = no
+limit) voice requests are in flight at once, from all clients together;
+further ones get `503` with `Retry-After`. The voice list and single voices
+are kept by the proxy for 60 seconds and served without taking a slot, so
+they stay available while the slots are busy; a sample holds its slot
+until the client has it, for at most 30 seconds.
 
 ```toml
 [backends.supertonic]
@@ -508,6 +528,10 @@ token = "APP_TOKEN"        # the backend's endpoint key (bearer)
 device = "a5000"           # billed product: supertonic/a5000/speak
 type = "speech"
 model = "supertonic-3"     # the model id the backend expects
+# sample languages accepted on the open preview route (supertonic-3)
+languages = ["en", "ko", "ja", "ar", "bg", "cs", "da", "de", "el", "es", "et",
+  "fi", "fr", "hi", "hr", "hu", "id", "it", "lt", "lv", "nl", "pl", "pt", "ro",
+  "ru", "sk", "sl", "sv", "tr", "uk", "vi"]
 timeout = 120
 health_path = "v1/health"
 ```

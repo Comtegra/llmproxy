@@ -28,8 +28,10 @@ FILES_OPTIONS = FILES_LIMITS + ("vision_models", "vision_engine",
     "redelivery_interval")
 
 # [security] options: block_internal_urls (a boolean, default true) refuses
-# client URLs to internal hosts (urlguard.py).
-SECURITY_OPTIONS = ("block_internal_urls",)
+# client URLs to internal hosts (urlguard.py); internal_tlds (a list of
+# names) refuses hosts whose last label is one of them, for Kubernetes
+# namespaces named like a public top-level domain.
+SECURITY_OPTIONS = ("block_internal_urls", "internal_tlds")
 
 
 def _validate_rate_limit(rl, prefix=""):
@@ -142,6 +144,13 @@ def validate(cfg):
     if "block_internal_urls" in security \
             and type(security["block_internal_urls"]) is not bool:
         raise ConfigError("security.block_internal_urls must be a boolean")
+    if "internal_tlds" in security:
+        names = security["internal_tlds"]
+        if type(names) is not list or not all(
+                type(n) is str and n and "." not in n for n in names):
+            raise ConfigError("security.internal_tlds must be a list of "
+                "names without dots")
+        security["internal_tlds"] = [n.lower() for n in names]
 
     for name, meta in cfg.get("backends", {}).items():
         # Required: without it the proxy cannot tell which endpoints may reach
@@ -177,6 +186,12 @@ def validate(cfg):
             for key in ("token", "device"):
                 if type(meta.get(key)) is not str or not meta[key].strip():
                     raise ConfigError('Backend "%s" %s must be a non-empty string' % (name, key))
+            # Languages a voice sample may be asked in (speech.voices).
+            langs = meta.get("languages")
+            if langs is not None and (type(langs) is not list or not langs
+                    or not all(type(x) is str and x for x in langs)):
+                raise ConfigError('Backend "%s" languages must be a '
+                    'non-empty list of language codes' % name)
         if meta["type"] == "conversion":
             # Besides authenticating the proxy to the backend, the token keys
             # the signature of background conversion ids (conversion_id.py):

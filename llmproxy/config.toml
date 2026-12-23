@@ -126,9 +126,12 @@ http_origin = "*"
 # (localhost, names without a dot, *.local, *.internal, *.svc, ...) get 400.
 # data: media URLs are allowed. The proxy does not resolve DNS: names that
 # resolve to internal addresses and redirects are for the backends' egress
-# policy. Not reloaded on SIGHUP.
+# policy. Kubernetes short names (<service>.<namespace>) are refused because
+# a namespace is not a public top-level domain; list namespaces that are
+# (prod, dev, app, ...) in internal_tlds. Not reloaded on SIGHUP.
 #[security]
 #block_internal_urls = true
+#internal_tlds = []
 
 # EU AI Act Art. 50(2) provenance marking. Generative responses (chat,
 # completions, messages, responses, decisions) carry an

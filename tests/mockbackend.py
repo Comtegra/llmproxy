@@ -236,14 +236,18 @@ async def responses(req):
         # Usage only in the terminal event; no [DONE]. `_terminal` lets tests
         # end the stream with response.completed / .incomplete / .failed.
         terminal = b.get("_terminal", "response.completed")
+        response = {"usage": {"input_tokens": 7, "output_tokens": 9}}
+        if "metadata" in b:
+            # vLLM copies request fields into the terminal response object.
+            response["metadata"] = b["metadata"]
+        if b.get("_pad_terminal"):
+            response["instructions"] = "x" * b["_pad_terminal"]
         return await _sse(req, [
             ("response.created", {"type": "response.created",
                 "response": {"id": "resp_1"}}),
             ("response.output_text.delta",
                 {"type": "response.output_text.delta", "delta": "hi"}),
-            (terminal, {"type": terminal,
-                "response": {"usage":
-                    {"input_tokens": 7, "output_tokens": 9}}}),
+            (terminal, {"type": terminal, "response": response}),
         ])
 
     return aiohttp.web.json_response({

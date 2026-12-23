@@ -132,16 +132,22 @@ async def revalidate(req, user):
     the key is unknown, expired or revoked. Goes through the same cache as
     require_auth, so it costs a database query at most once per
     ``auth_cache_ttl`` and sees a SIGHUP flush at once. A database outage
-    does not end a live session: the row it started with is returned."""
+    does not end a live session: the row it started with is returned.
+
+    It skips the lookup slots (auth_max_concurrent_lookups): they guard
+    against floods of unknown keys, and with them a flood of failing logins
+    kept every slot busy, so a revoked key's session lived on as if the
+    database were down (LP3-05). Live sessions are few and have their own
+    limits, and each re-checks once per REAUTH_INTERVAL."""
     try:
-        return await _lookup(req, user["secret"])
+        return await _lookup(req, user["secret"], slots=False)
     except aiohttp.web.HTTPUnauthorized:
         return None
     except aiohttp.web.HTTPServiceUnavailable:
         return user
 
 
-async def _lookup(req, digest):
+async def _lookup(req, digest, *, slots=True):
     ttl = req.app["config"].get("auth_cache_ttl", DEFAULT_CACHE_TTL)
     now = time.monotonic()
 
@@ -164,7 +170,7 @@ async def _lookup(req, digest):
     metrics.AUTH_CACHE_MISSES_TOTAL.inc()
 
     try:
-        rows = await _fetch(req, digest)
+        rows = await _fetch(req, digest, slots=slots)
     except DatabaseError as e:
         # Nothing has been sent to the client and no backend was called, so
         # rejecting this one request is safe; killing the worker would also
@@ -205,7 +211,7 @@ async def _lookup(req, digest):
     return row
 
 
-async def _fetch(req, digest):
+async def _fetch(req, digest, *, slots=True):
     """The database rows for ``digest``, with at most one query per digest in
     flight: a request that misses while another request is already looking
     the same digest up waits for that result instead of querying again."""
@@ -216,11 +222,17 @@ async def _fetch(req, digest):
             return await asyncio.shield(fut)
         except _LeaderGone:
             continue
+        except _NoSlot:
+            # The leader found no slot; a caller that skips them asks itself.
+            if slots:
+                raise
+            continue
 
     fut = asyncio.get_running_loop().create_future()
     _inflight[digest] = fut
     try:
-        rows = await _query(req, digest)
+        rows = await (_query(req, digest) if slots
+            else _query_db(req, digest))
     except (DatabaseError, _NoSlot) as e:
         # The same outcome applies to everyone waiting for this digest.
         fut.set_exception(e)
