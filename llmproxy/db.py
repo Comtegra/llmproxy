@@ -220,6 +220,12 @@ class MongoDatabase:
     async def user_create(self, secret_hash, expires=None, comment=None):
         raise NotImplementedError("not implemented for MongoDB")
 
+    # The fields user_list() reads; the queries fetch only these (plus _id,
+    # which Mongo always returns). A field used below but missing here reads
+    # as absent, with no error, so add any new one to its list.
+    KEY_FIELDS = ("user_id", "secret", "date_expiry", "comment")
+    ACCOUNT_FIELDS = ("namespace", "org_id", "subscription_level")
+
     async def user_list(self, secret_hash="", include_expired=False,
             exact=False):
         # Mongo always matches the full digest; `exact` is accepted for
@@ -240,7 +246,7 @@ class MongoDatabase:
                     {"date_expiry": None},
                     {"date_expiry": {"$gt": datetime.datetime.now(datetime.UTC)}},
                 ],
-            })
+            }, self.KEY_FIELDS)
             if key is None:
                 return []
 
@@ -255,7 +261,8 @@ class MongoDatabase:
             # flag has to be checked here or a disabled account keeps using
             # every LLM endpoint. Same filter the platform uses itself.
             user = await self.db["cgc"]["rest_users"].find_one(
-                {"_id": user_id, "disabled": {"$ne": True}})
+                {"_id": user_id, "disabled": {"$ne": True}},
+                self.ACCOUNT_FIELDS)
             if user is None:
                 return []
         except (pymongo.errors.PyMongoError, bson.errors.BSONError) as e:

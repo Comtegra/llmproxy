@@ -6,6 +6,7 @@ proxy must honour the flag. Incomplete account data must reject the key (401)
 instead of crashing the request with a KeyError (500).
 """
 
+import datetime
 import unittest
 import unittest.mock
 
@@ -14,19 +15,42 @@ import bson.errors
 from llmproxy import db
 
 
+class _Document(dict):
+    """A returned document; reading a field that was not fetched fails."""
+
+    def __init__(self, doc, projection):
+        self.fetched = {"_id", *(doc if projection is None else projection)}
+        super().__init__((k, v) for k, v in doc.items() if k in self.fetched)
+
+    def _check(self, field):
+        assert field in self.fetched, "%s is read but not fetched" % field
+
+    def __contains__(self, field):
+        self._check(field)
+        return super().__contains__(field)
+
+    def __getitem__(self, field):
+        self._check(field)
+        return super().__getitem__(field)
+
+    def get(self, field, default=None):
+        self._check(field)
+        return super().get(field, default)
+
+
 class _Collection:
     def __init__(self, docs, error=None):
         self.docs = docs
         self.error = error
         self.queries = []
 
-    async def find_one(self, query):
+    async def find_one(self, query, projection=None):
         self.queries.append(query)
         if self.error is not None:
             raise self.error
         for doc in self.docs:
             if _matches(doc, query):
-                return doc
+                return _Document(doc, projection)
         return None
 
 
@@ -72,6 +96,23 @@ class TestMongoUserList(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(rows[0]["_namespace"], "ns")
         self.assertEqual(rows[0]["_org_id"], "o1")
         self.assertEqual(rows[0]["_user_id"], "u1")
+
+    async def test_row_is_complete(self):
+        # Compare the whole row: a field that was not fetched looks just like
+        # one that is not set.
+        expiry = datetime.datetime(2100, 1, 1, tzinfo=datetime.UTC)
+        required = {"id": "k1", "_user_id": "u1", "_namespace": "ns",
+            "secret": "abc"}
+        for fields, key, user in (
+                ({"_org_id": "o1", "_tier": "basic", "expires": expiry,
+                    "comment": "c"}, {"date_expiry": expiry}, {}),
+                ({"_org_id": "", "_tier": "", "expires": None,
+                    "comment": None}, {"comment": None},
+                    {"org_id": None, "subscription_level": None})):
+            with self.subTest(fields=fields):
+                rows = await _mongo([_key(**key)], [_user(**user)]) \
+                    .user_list("abc", exact=True)
+                self.assertEqual(rows, [required | fields])
 
     async def test_account_without_disabled_field_is_active(self):
         user = _user()
