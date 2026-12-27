@@ -43,18 +43,43 @@ def warn_backend_config(app):
                 "disabled (verify_ssl = false)", name)
 
 
+# Limit for one backend check at startup, in seconds.
+BACKEND_CHECK_TIMEOUT = 5
+
+
+async def check_backend(client, name, cfg):
+    try:
+        ssl = None if cfg.get("verify_ssl", True) else False
+        health_path = cfg.get("health_path", "health")
+        # ClientTimeout would round the limit up to a whole second.
+        async with asyncio.timeout(BACKEND_CHECK_TIMEOUT), \
+                client.get(yarl.URL(cfg["url"]) / health_path, ssl=ssl):
+            logging.info("Backend %s ready", name)
+    except aiohttp.ClientError as e:
+        logging.error("Backend %s not ready: %s", name, e)
+    except TimeoutError:
+        logging.error("Backend %s not ready: no answer in %s s", name,
+            BACKEND_CHECK_TIMEOUT)
+    except (KeyError, TypeError, ValueError) as e:
+        # Not a failed request: the address cannot be used.
+        raise config.ConfigError('Backend "%s" cannot be checked: %r' %
+            (name, e)) from e
+
+
 async def check_backends(app):
     warn_backend_config(app)
-    for name, cfg in app["config"].get("backends", {}).items():
-        try:
-            ssl = None if cfg.get("verify_ssl", True) else False
-            health_path = cfg.get("health_path", "health")
-            await app["client"].get(
-                yarl.URL(cfg["url"]) / health_path, ssl=ssl,
-                raise_for_status=True)
-            logging.info("Backend %s ready", name)
-        except aiohttp.ClientError as e:
-            logging.error("Backend %s not ready: %s", name, e)
+    try:
+        # Not the shared session: its pool may be smaller than the number of
+        # backends, and the checks would wait for each other.
+        async with aiohttp.ClientSession(raise_for_status=True,
+                cookie_jar=aiohttp.DummyCookieJar(),
+                connector=aiohttp.TCPConnector(limit=0)) as client, \
+                asyncio.TaskGroup() as tg:
+            for name, cfg in app["config"].get("backends", {}).items():
+                tg.create_task(check_backend(client, name, cfg))
+    except ExceptionGroup as e:
+        # main() reports a plain ConfigError.
+        raise e.exceptions[0]
 
 
 @aiohttp.web.middleware
@@ -321,6 +346,9 @@ async def create_app(cfg):
     if "billing_buffer" in app and cfg["db"]["uri"].startswith("mongodb://"):
         app.cleanup_ctx.append(billing_buffer.replayer_ctx)
 
+    # Before the sessions below are open: it raises on a broken config.
+    await check_backends(app)
+
     timeout = aiohttp.ClientTimeout(
         connect=app["config"]["timeout_connect"],
         sock_read=app["config"]["timeout_read"],
@@ -349,8 +377,6 @@ async def create_app(cfg):
     async def db_close(app):
         await shutdown_all()
     app.on_cleanup.append(db_close)
-
-    await check_backends(app)
 
     return app
 
