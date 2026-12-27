@@ -9,6 +9,7 @@ import sys
 import uuid
 
 import aiohttp.web
+import aiohttp.web_log
 import yarl
 
 from . import (
@@ -355,6 +356,21 @@ async def create_app(cfg):
     return app
 
 
+class AccessLogger(aiohttp.web_log.AccessLogger):
+    """Access log without successful health probes.
+
+    They repeat every few seconds and drown out the API requests.  A failed
+    probe is logged, and so is a request that came through a reverse proxy
+    (X-Forwarded-For), because an orchestrator probes the pod directly."""
+
+    def log(self, request, response, time):
+        if response.status == 200 \
+                and request.path in (health.READYZ_PATH, health.LIVEZ_PATH) \
+                and "X-Forwarded-For" not in request.headers:
+            return
+        super().log(request, response, time)
+
+
 parser = argparse.ArgumentParser()
 parser.add_argument("-c", "--config", type=pathlib.Path)
 parser.add_argument("--create-config", action="store_true")
@@ -400,6 +416,7 @@ def main():
         host=app["config"]["host"],
         port=app["config"]["port"],
         ssl_context=ssl_ctx,
+        access_log_class=AccessLogger,
         access_log_format="%a \"%r\" %s %Tfs",
         loop=loop,
         # Billing-critical: on client disconnect the handler MUST run to

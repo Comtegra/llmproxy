@@ -887,7 +887,8 @@ In Kubernetes, point the readiness probe and a startup probe at `/readyz`.
 Keep the startup probe window (`periodSeconds` x `failureThreshold`) longer
 than `db.startup_timeout`, and point liveness at `/livez` on the API port: it
 answers whenever the event loop does, so a database outage never restarts
-the container.
+the container. Successful probes (200) are left out of the access log unless
+they carry an `X-Forwarded-For` header; failed ones are logged.
 
 ```yaml
 livenessProbe:
