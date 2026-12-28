@@ -16,10 +16,13 @@ was in flight when the worker died.
 """
 
 import asyncio
+import contextlib
 import datetime
 import decimal
 import json
 import math
+import socket
+import struct
 import time
 
 import aiohttp
@@ -54,6 +57,26 @@ DRAIN_TIMEOUT = 30
 DRAIN_GRACE = 2.0
 
 HEARTBEAT_DEFAULT = 30
+
+# Size limit of one WebSocket message, from the client and from the backend,
+# bytes: a message of this size or more ends the session. aiohttp refuses it
+# by the length in the frame header, before it buffers the payload. The
+# largest valid message is an input_audio_buffer.append with the 5 s of 24 kHz
+# PCM16 the backend takes at once: 320 kB of base64 and a little JSON.
+MAX_MESSAGE_BYTES = 1024 ** 2
+TOO_BIG = "too_big"
+
+# After refusing a client's message the proxy drops what the client still
+# sends (see _drop_input) until nothing came for DROP_INPUT_SILENCE seconds,
+# DROP_INPUT_TIMEOUT at most (as long as aiohttp waits for the client's close
+# frame when it closes a session).
+DROP_INPUT_SILENCE = 1
+DROP_INPUT_TIMEOUT = 10
+
+# When a session closes, the client has this long to take what is still
+# buffered for it; then its connection is aborted (see _ClientWebSocket). As
+# long as aiohttp waits for the client's close frame.
+CLOSE_TIMEOUT = 10
 
 # How often a live session re-checks its API key (see _watch_key).
 REAUTH_INTERVAL = 1.0
@@ -186,15 +209,124 @@ def _pin_model(data, model):
     return json.dumps(evt)
 
 
+def _unread(transport):
+    """Does ``transport`` hold data that the client did not make room for?"""
+    try:
+        return transport.get_write_buffer_size() > 0
+    except AttributeError:
+        return False  # a closed TLS transport: it gives up after 30 s itself
+
+
+def _abort_unread(f_req, transport):
+    if not _unread(transport):
+        return
+    f_req.app.logger.warning("Realtime client stopped reading; connection "
+        "dropped: request_id=%s", f_req["request_id"])
+    # Linger 0: drop what is in the kernel's send buffer as well.
+    with contextlib.suppress(OSError):
+        transport.get_extra_info("socket").setsockopt(socket.SOL_SOCKET,
+            socket.SO_LINGER, struct.pack("ii", 1, 0))
+    transport.abort()
+
+
+class _ClientWebSocket(aiohttp.web.WebSocketResponse):
+    """The client's end of a session, which a client that stopped reading
+    cannot hold open.
+
+    aiohttp waits without a limit until the client makes room for more data:
+    when it sends or closes, and so also in receive(), which answers pings and
+    closes after an error. Here the connection is aborted when one send waited
+    for ``idle_timeout`` seconds, or CLOSE_TIMEOUT seconds after the close
+    began. For the pumps that is a client that disconnected.
+
+    Do not cancel such a wait instead (wait_for, timeout): all waits of one
+    connection share a future, so that would also cancel _forward_down, which
+    may still have segments to bill.
+
+    No compression, so that the work for a message is in proportion to what
+    the client sent."""
+
+    def __init__(self, f_req, idle_timeout):
+        super().__init__(max_msg_size=MAX_MESSAGE_BYTES, compress=False)
+        # Not looked up later: aiohttp forgets a transport it has closed,
+        # though it may still be flushing.
+        self._client = f_req, f_req.transport
+        self._idle_timeout = idle_timeout
+
+    @property
+    def unread(self):
+        return _unread(self._client[1])
+
+    def abort_unread(self):
+        _abort_unread(*self._client)
+
+    def _abort_later(self, seconds):
+        # Without a reference to self, which can hold received messages.
+        return asyncio.get_running_loop().call_later(seconds, _abort_unread,
+            *self._client)
+
+    async def _send(self, coro):
+        timer = self._abort_later(self._idle_timeout)
+        try:
+            await coro
+        finally:
+            timer.cancel()
+
+    async def send_str(self, data, compress=None):
+        await self._send(super().send_str(data, compress))
+
+    async def send_bytes(self, data, compress=None):
+        await self._send(super().send_bytes(data, compress))
+
+    async def pong(self, message=b""):
+        await self._send(super().pong(message))
+        await asyncio.sleep(0)  # as in _forward_up: receive() answers pings itself
+
+    async def close(self, **kwargs):
+        if not self.closed:
+            # Runs on when close() returns: the transport may still have to
+            # flush.
+            self._abort_later(CLOSE_TIMEOUT)
+        try:
+            return await super().close(**kwargs)
+        except asyncio.CancelledError:
+            if asyncio.current_task().cancelling():
+                raise
+            # Not this task was cancelled, but a pump that waited for the
+            # same future. The connection is already being closed.
+            return True
+
+
+async def _drop_input(ws_client):
+    """Let a client whose message was refused see the close frame.
+
+    aiohttp sends close 1009 and closes the socket at once, mostly while the
+    client is still sending that message. The kernel answers the rest with a
+    connection reset, and many clients then report only that. So keep a
+    duplicate of the socket open and drop what still comes in, until the
+    client disconnects or falls silent."""
+    sock = ws_client.get_extra_info("socket")
+    if sock is None or ws_client.get_extra_info("sslcontext"):
+        return  # disconnected, or TLS: asyncio still reads its shutdown
+    loop = asyncio.get_running_loop()
+    with contextlib.suppress(OSError):  # TimeoutError is an OSError
+        with sock.dup() as dup:
+            async with asyncio.timeout(DROP_INPUT_TIMEOUT):
+                while await asyncio.wait_for(loop.sock_recv(dup, 2 ** 18),
+                        DROP_INPUT_SILENCE):
+                    # sock_recv does not yield while there is data to read
+                    await asyncio.sleep(0)
+
+
 async def _forward_up(ws_client, ws_backend, key=None, idle_timeout=None,
         model=None):
     """Client -> backend frames, verbatim but for the session model.
 
     With ``model`` set, a session configuration in a TEXT frame is pinned
     to it (_pin_model). Ends with KEY_EXPIRED before forwarding a frame
-    once the key has expired, and with IDLE when the client sent nothing
-    for ``idle_timeout`` seconds (an idle session still holds a backend
-    connection)."""
+    once the key has expired, with IDLE when the client sent nothing for
+    ``idle_timeout`` seconds (an idle session still holds a backend
+    connection), and with TOO_BIG after a message over MAX_MESSAGE_BYTES."""
     while True:
         try:
             msg = await ws_client.receive(timeout=idle_timeout)
@@ -203,6 +335,11 @@ async def _forward_up(ws_client, ws_backend, key=None, idle_timeout=None,
         if msg.type in (aiohttp.WSMsgType.CLOSE, aiohttp.WSMsgType.CLOSING,
                 aiohttp.WSMsgType.CLOSED):
             return None
+        if (msg.type == aiohttp.WSMsgType.ERROR
+                and isinstance(msg.data, aiohttp.WebSocketError)
+                and msg.data.code == aiohttp.WSCloseCode.MESSAGE_TOO_BIG):
+            await _drop_input(ws_client)
+            return TOO_BIG
         if key is not None and key.expired():
             return KEY_EXPIRED
         if msg.type == aiohttp.WSMsgType.TEXT:
@@ -210,6 +347,8 @@ async def _forward_up(ws_client, ws_backend, key=None, idle_timeout=None,
                 else _pin_model(msg.data, model))
         elif msg.type == aiohttp.WSMsgType.BINARY:
             await ws_backend.send_bytes(msg.data)
+        # receive() and send do not yield while more messages are queued.
+        await asyncio.sleep(0)
 
 
 async def _watch_key(f_req, user, key):
@@ -251,6 +390,7 @@ async def _forward_down(ws_backend, ws_client, on_completed):
                 await ws_client.send_bytes(msg.data)
             except (ConnectionError, aiohttp.ClientError):
                 pass
+        await asyncio.sleep(0)  # as in _forward_up
 
 
 def _backend_model(b_name, b_cfg):
@@ -284,6 +424,7 @@ async def _connect_backend(req, b_name, b_cfg):
             b_url,
             headers={"Authorization": "Bearer %s" % b_cfg["token"]},
             heartbeat=b_cfg.get("heartbeat", HEARTBEAT_DEFAULT),
+            max_msg_size=MAX_MESSAGE_BYTES,
             ssl=ssl_verify)
     except aiohttp.ServerTimeoutError as e:
         metrics.BACKEND_DURATION_SECONDS.labels(b_name).observe(
@@ -372,9 +513,11 @@ async def realtime(f_req):
 
 async def _session(f_req, user, b_name, b_cfg):
     app = f_req.app
+    idle_timeout = b_cfg.get("idle_timeout", IDLE_TIMEOUT_DEFAULT)
+    pumps = ()
     ws_backend = await _connect_backend(f_req, b_name, b_cfg)
     try:
-        ws_client = aiohttp.web.WebSocketResponse()
+        ws_client = _ClientWebSocket(f_req, idle_timeout)
         # Transcript semantics come from the input audio (the Art. 50(2)
         # no-substantial-alteration carve-out): header-only marking, and the
         # 101 is the only header carrier a WS has.
@@ -409,13 +552,13 @@ async def _session(f_req, user, b_name, b_cfg):
             metrics.AUDIO_SECONDS_TOTAL.labels(b_name).inc(float(seconds))
 
         key = _KeyState(user)
-        idle_timeout = b_cfg.get("idle_timeout", IDLE_TIMEOUT_DEFAULT)
         up = asyncio.create_task(
             _forward_up(ws_client, ws_backend, key, idle_timeout,
                 _backend_model(b_name, b_cfg)))
         down = asyncio.create_task(
             _forward_down(ws_backend, ws_client, on_completed))
         watch = asyncio.create_task(_watch_key(f_req, user, key))
+        pumps = up, watch
         done, _ = await asyncio.wait({up, down, watch},
             return_when=asyncio.FIRST_COMPLETED)
 
@@ -424,7 +567,8 @@ async def _session(f_req, user, b_name, b_cfg):
             or (up in done and up.exception() is None
                 and up.result() == KEY_EXPIRED)
             or (down in done and isinstance(down.exception(), KeyExpired)))
-        idle = up in done and up.exception() is None and up.result() == IDLE
+        up_end = up.result() if up in done and up.exception() is None else None
+        idle = up_end == IDLE
 
         if revoked:
             # No drain grace: nothing more may be billed to, or delivered
@@ -461,13 +605,26 @@ async def _session(f_req, user, b_name, b_cfg):
             if idle:
                 app.logger.info("Realtime session ended: client idle for "
                     "%s s; request_id=%s", idle_timeout, f_req["request_id"])
+            elif up_end == TOO_BIG:
+                app.logger.info("Realtime session ended: client message of "
+                    "%d bytes or more; request_id=%s", MAX_MESSAGE_BYTES,
+                    f_req["request_id"])
+            b_code = ws_client.close_code or 1000
+            code = IDLE_CLOSE if idle else INTERNAL_ERROR
             await asyncio.wait({down}, timeout=DRAIN_GRACE)
-            await ws_backend.close(code=ws_client.close_code or 1000)
+            if ws_client.unread:
+                # The client does not read, so the down pump may be waiting
+                # for it, with segments left to bill. End that wait first,
+                # then give the pump its grace period.
+                await ws_client.close(code=code)
+                ws_client.abort_unread()
+                await asyncio.wait({down}, timeout=DRAIN_GRACE)
+            await ws_backend.close(code=b_code)
             # Up can also end on a BACKEND error (its send failed) with the
             # client still connected: make sure the client gets a close
             # frame. When the disconnect was the client's this is a no-op
             # (aiohttp already closed it).
-            await ws_client.close(code=IDLE_CLOSE if idle else INTERNAL_ERROR)
+            await ws_client.close(code=code)
         up.cancel()
         watch.cancel()
         try:
@@ -479,4 +636,8 @@ async def _session(f_req, user, b_name, b_cfg):
             await asyncio.gather(up, down, watch, return_exceptions=True)
         return ws_client
     finally:
+        # Also when ending the session failed: a pump left behind would go on
+        # waiting for the client.
+        for pump in pumps:
+            pump.cancel()
         await ws_backend.close()

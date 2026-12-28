@@ -1,0 +1,10 @@
+# Packages the image and CI install from PyPI because Alpine 3.23 has older
+# ones (aiohttp 3.13.5, yarl 1.20.0). Keep the versions equal to the ones in
+# pyproject.toml. Hashes: musllinux wheels for Python 3.12, x86_64 and aarch64;
+# without them the build fails rather than compile or use a pure Python wheel.
+aiohttp==3.14.5 \
+    --hash=sha256:3be7dd397d64ca3e1869626fa9318aaebb54b7bf93bc72d7a205448d83e4f748 \
+    --hash=sha256:19e2ba471507c34f8252402ab50f5ab512398b9ea8c8f1cb26beb3f75793ba30
+yarl==1.25.1 \
+    --hash=sha256:68782fdb4027b8d1eee25ec35e9a6db05e863b899eb0310b3a33b6c3fef55707 \
+    --hash=sha256:e80f557716fd765439577131e526b8942ffc2c07bdbc5e39fa62f660ba1e963f
