@@ -1,4 +1,6 @@
-from llmproxy import config, ratelimit
+import unittest.mock
+
+from llmproxy import config, ratelimit, speech
 
 from .test_proxy import LLMProxyAppTestCase, _parse_metrics
 from . import mockbackend
@@ -138,6 +140,62 @@ class TestSpeech(LLMProxyAppTestCase):
         async with self.client.get(front + "?lang=pt-BR&format=wav") as res:
             self.assertEqual(res.status, 200)
 
+    async def test_preview_lang_from_backend_languages(self):
+        # LP3-06: with the backend's languages listed, only those pass.
+        b_cfg = next(c for c in self.app["config"]["backends"].values()
+            if c["type"] == "speech")
+        b_cfg["languages"] = ["en", "pl"]
+        front = "/v1/audio/voices/abc123/preview"
+        for lang, status in (("pl", 200), ("en", 200), ("xx", 400),
+                ("pt-BR", 400), ("PL", 400)):
+            with self.subTest(lang=lang):
+                async with self.client.get(front + "?lang=" + lang) as res:
+                    self.assertEqual(res.status, status)
+
+    async def test_voice_list_is_cached_outside_the_slots(self):
+        # LP3-07: a client holding every slot cannot take the list away.
+        async with self.client.get("/v1/audio/voices") as res:
+            first = await res.json()
+        async with self.client.get("/v1/audio/voices/abc123") as res:
+            voice = await res.json()
+        calls = len(self.calls())
+        self.app["voices_in_flight"] = 16
+        async with self.client.get("/v1/audio/voices") as res:
+            self.assertEqual(res.status, 200)
+            self.assertEqual(await res.json(), first)
+        async with self.client.get("/v1/audio/voices/abc123") as res:
+            self.assertEqual(await res.json(), voice)
+        self.assertEqual(len(self.calls()), calls)
+        # Samples are not cached: they still need a slot.
+        async with self.client.get(
+                "/v1/audio/voices/abc123/preview") as res:
+            self.assertEqual(res.status, 503)
+        self.app["voices_in_flight"] = 0
+        with unittest.mock.patch.object(speech, "VOICES_CACHE_TTL", 0):
+            self.app["voices_cache"].clear()
+            async with self.client.get("/v1/audio/voices") as res:
+                self.assertEqual(res.status, 200)
+            async with self.client.get("/v1/audio/voices") as res:
+                self.assertEqual(res.status, 200)
+        self.assertEqual(len(self.calls()), calls + 2)
+
+    async def test_sample_is_sent_inside_the_slot(self):
+        # LP3-08: the slot is released only after the sample went out.
+        seen = []
+        send = speech._send_sample
+
+        async def spy(f_req, body, content_type):
+            seen.append(self.app["voices_in_flight"])
+            return await send(f_req, body, content_type)
+
+        with unittest.mock.patch.object(speech, "_send_sample", spy):
+            async with self.client.get(
+                    "/v1/audio/voices/abc123/preview") as res:
+                self.assertEqual(res.status, 200)
+                self.assertTrue((await res.read()).startswith(b"OggS"))
+        self.assertEqual(seen, [1])
+        self.assertEqual(self.app["voices_in_flight"], 0)
+
     async def test_voice_requests_in_flight_are_bounded(self):
         # The routes are open: a global cap bounds the backend calls (and
         # the up to 8 MiB each buffers) all clients can have in flight.
@@ -153,6 +211,7 @@ class TestSpeech(LLMProxyAppTestCase):
                 self.assertIn(res.status, (200, 404))
         self.assertEqual(self.app["voices_in_flight"], 0)
         self.app["voices_in_flight"] = 1
+        self.app["voices_cache"].clear()  # a cached list needs no slot
         async with self.client.get("/v1/audio/voices") as res:
             self.assertEqual(res.status, 503)
         self.app["config"]["voices_max_in_flight"] = 0
@@ -174,6 +233,16 @@ class TestSpeechConfig(LLMProxyAppTestCase):
             del meta[missing]
             with self.assertRaises(config.ConfigError):
                 config.validate({"backends": {"tts": meta}})
+
+    def test_speech_languages(self):
+        meta = {"url": "http://x", "token": "t", "device": "a5000",
+            "type": "speech"}
+        config.validate({"backends": {"tts": {**meta, "languages": ["pl"]}}})
+        for bad in ("pl", [], [""], [1]):
+            with self.subTest(languages=bad), \
+                    self.assertRaises(config.ConfigError):
+                config.validate({"backends": {"tts": {**meta,
+                    "languages": bad}}})
 
     def test_voices_max_in_flight(self):
         for value in (0, 16):

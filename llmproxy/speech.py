@@ -10,8 +10,10 @@ write to the client must finish within ``timeout_read``, else the connection
 is dropped (streaming.write_in_time), so such a client cannot keep the
 backend connection and its slot.
 """
+import asyncio
 import json
 import re
+import time
 
 import aiohttp.web
 import yarl
@@ -28,12 +30,23 @@ FRONT_VOICES = "/v1/audio/voices"
 BACKEND_VOICES = "/v1/voices"
 PREVIEW_QUERY = ("lang", "format")
 # A language tag (en, pl, pt-BR): what a sample is cached under, so an open
-# route cannot make the backend synthesize one per arbitrary string.
+# route cannot make the backend synthesize one per arbitrary string. With
+# the backend option ``languages`` set, only those codes pass (LP3-06):
+# the pattern alone still allows thousands of codes per voice.
 PREVIEW_LANG = re.compile(r"[A-Za-z]{2,3}(-[A-Za-z0-9]{2,8})?")
 # Voice requests in flight at once, all clients together (top-level option
 # voices_max_in_flight, 0: no limit). The routes are open and each buffers
 # up to MAX_VOICES_BYTES.
 MAX_VOICES_IN_FLIGHT_DEFAULT = 16
+# The voice list and single voices are kept this long (seconds) and served
+# without a slot, so a client holding every slot cannot take the list away
+# from the others (LP3-07).
+VOICES_CACHE_TTL = 60
+VOICES_CACHE_MAX = 64
+# Longest a sample may take to reach the client. It is sent while its slot
+# is held, so a client that does not read cannot pile up buffered samples
+# outside the limit (LP3-08), nor hold the slot for long.
+VOICE_SEND_TIMEOUT = 30
 
 
 def default_backend(app):
@@ -137,9 +150,16 @@ async def voices(f_req):
     if "format" in query and query["format"] not in FORMATS:
         raise errors.bad_request(f_req, "Unsupported format %r; use one of: "
             "%s." % (query["format"], ", ".join(FORMATS)), param="format")
-    if "lang" in query and not PREVIEW_LANG.fullmatch(query["lang"]):
+    if "lang" in query and not _lang_ok(b_cfg, query["lang"]):
         raise errors.bad_request(f_req,
-            "'lang' must be a language code such as 'en'.", param="lang")
+            "'lang' must be a supported language code such as 'en'.",
+            param="lang")
+
+    preview = f_req.path.endswith("/preview")
+    cache = app.setdefault("voices_cache", {})
+    if not preview and (hit := cache.get((b_name, path))) is not None \
+            and hit[0] > time.monotonic():
+        return aiohttp.web.json_response(hit[1])
 
     limit = app["config"].get("voices_max_in_flight",
         MAX_VOICES_IN_FLIGHT_DEFAULT)
@@ -153,6 +173,48 @@ async def voices(f_req):
         return await _voices(f_req, b_name, b_cfg, path, query)
     finally:
         app["voices_in_flight"] -= 1
+
+
+def _lang_ok(b_cfg, lang):
+    langs = b_cfg.get("languages")
+    if langs is not None:
+        return lang in langs
+    return PREVIEW_LANG.fullmatch(lang) is not None
+
+
+def _cache_put(app, key, data):
+    cache = app["voices_cache"]
+    now = time.monotonic()
+    for k in [k for k, (deadline, _) in cache.items() if deadline <= now]:
+        del cache[k]
+    if len(cache) >= VOICES_CACHE_MAX:
+        cache.pop(next(iter(cache)))
+    cache[key] = (now + VOICES_CACHE_TTL, data)
+
+
+async def _send_sample(f_req, body, content_type):
+    """Send a sample before the slot is released, within VOICE_SEND_TIMEOUT;
+    a client that does not take it in time loses the connection."""
+    f_res = aiohttp.web.StreamResponse(headers={"Content-Type": content_type,
+        "Cache-Control": "public, max-age=86400"})
+    f_res.content_length = len(body)
+    streaming.set_prepared_headers(f_req, f_res)
+    view = memoryview(body)
+    try:
+        async with asyncio.timeout(VOICE_SEND_TIMEOUT):
+            await f_res.prepare(f_req)
+            for start in range(0, len(view), CHUNK_BYTES):
+                await f_res.write(view[start:start + CHUNK_BYTES])
+            await f_res.write_eof()
+    except TimeoutError:
+        f_req.app.logger.info("Client did not take a voice sample in %ss; "
+            "connection dropped: request_id=%s", VOICE_SEND_TIMEOUT,
+            f_req["request_id"])
+        if (transport := f_req.transport) is not None:
+            transport.abort()
+    except OSError as e:
+        f_req.app.logger.info("Client disconnected: %s", e)
+    return f_res
 
 
 async def _voices(f_req, b_name, b_cfg, path, query):
@@ -174,8 +236,7 @@ async def _voices(f_req, b_name, b_cfg, path, query):
                 raise aiohttp.web.HTTPBadGateway(text="Voice answer too large")
             content_type = b_res.headers.get("Content-Type", "application/octet-stream")
     if f_req.path.endswith("/preview"):
-        return aiohttp.web.Response(body=body, headers={"Content-Type": content_type,
-            "Cache-Control": "public, max-age=86400"})
+        return await _send_sample(f_req, body, content_type)
     try:
         data = json.loads(body)
     except ValueError:
@@ -184,4 +245,5 @@ async def _voices(f_req, b_name, b_cfg, path, query):
         data["voices"] = [front_voice(v) for v in data["voices"]]
     else:
         front_voice(data)
+    _cache_put(app, (b_name, path), data)
     return aiohttp.web.json_response(data)

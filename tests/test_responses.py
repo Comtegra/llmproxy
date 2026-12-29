@@ -1,5 +1,8 @@
 import unittest
 
+import aiohttp
+import aiohttp.test_utils
+
 from llmproxy.responses import (
     StatefulNotSupported,
     _ResponsesStreamUsage,
@@ -195,3 +198,85 @@ class TestResponsesRoute(LLMProxyAppTestCase):
             {"product": "mymodel/none/prompt", "quantity": 7},
             {"product": "mymodel/none/completion", "quantity": 9},
         ])
+
+    async def test_oversized_echoed_fields_refused(self):
+        cases = [
+            ({"metadata": {"k": "v" * 513}}, "metadata"),
+            ({"metadata": {"k" * 65: "v"}}, "metadata"),
+            ({"metadata": {str(i): "v" for i in range(17)}}, "metadata"),
+            ({"metadata": {"k": 1}}, "metadata"),
+            ({"metadata": "x"}, "metadata"),
+            ({"user": "u" * 513}, "user"),
+            ({"prompt_cache_key": "p" * 513}, "prompt_cache_key"),
+            ({"safety_identifier": "s" * 513}, "safety_identifier"),
+        ]
+        for extra, param in cases:
+            with self.subTest(param=param, extra=str(extra)[:40]):
+                body = {"model": "mymodel", "stream": True,
+                    "input": [{"role": "user", "content": "hi"}], **extra}
+                async with self.client.post("/v1/responses", json=body,
+                        headers={"Authorization": "Bearer mytoken"}) as res:
+                    self.assertEqual(res.status, 400)
+                    self.assertEqual((await res.json())["error"]["param"],
+                        param)
+        self.assertNotIn("/v1/responses", self.backend.app["paths"])
+        self.assertListEqual(await self.get_events(), [])
+
+    async def test_normal_echoed_fields_pass(self):
+        body = {"model": "mymodel", "stream": True,
+            "metadata": {str(i): "v" * 512 for i in range(16)},
+            "user": "u" * 512, "input": [{"role": "user", "content": "hi"}]}
+        async with self.client.post("/v1/responses", json=body,
+                headers={"Authorization": "Bearer mytoken"}) as res:
+            self.assertEqual(res.status, 200)
+            await res.read()
+        self.assertEqual(len(await self.get_events(expect=2)), 2)
+
+
+class TestResponsesCutOff(LLMProxyAppTestCase):
+    async def get_server(self, app):
+        # As deployed (app.main): handler_cancellation=False, so the handler
+        # outlives the connection it cut and still bills.
+        class Server(aiohttp.test_utils.TestServer):
+            async def _make_runner(self, **kwargs):
+                kwargs["handler_cancellation"] = False
+                return await super()._make_runner(**kwargs)
+        return Server(app)
+
+    async def test_cut_off_stream_is_billed_an_estimate(self):
+        # LP3-03: the terminal event repeats request fields, so a client can
+        # push it alone past max_sse_event_bytes. The answer (the deltas)
+        # is out by then; the stream must not end unbilled.
+        self.app["config"]["max_sse_event_bytes"] = 2 ** 16
+        body = {"model": "mymodel", "stream": True,
+            "_pad_terminal": 2 ** 17,
+            "input": [{"role": "user", "content": "hi"}]}
+        with self.assertLogs(self.app.logger, level="ERROR") as logs:
+            async with self.client.post("/v1/responses", json=body,
+                    headers={"Authorization": "Bearer mytoken"}) as res:
+                self.assertEqual(res.status, 200)
+                with self.assertRaises(aiohttp.ClientPayloadError):
+                    await res.read()
+            # The handler bills after the connection is cut.
+            events = await self.get_events(expect=2)
+        log = "\n".join(logs.output)
+        self.assertIn("billed an estimate", log)
+        self.assertIn("key_id=", log)
+        self.assertEqual([e["product"] for e in events],
+            ["mymodel/none/prompt", "mymodel/none/completion"])
+        self.assertGreater(events[0]["quantity"], 0)
+        self.assertEqual(events[1]["quantity"], 1)  # "hi"
+
+
+class TestStreamUsageEstimate(unittest.TestCase):
+    def test_estimate_counts_deltas_and_request(self):
+        acc = _ResponsesStreamUsage()
+        acc(CREATED_EVENT)
+        acc(DELTA_EVENT)
+        self.assertEqual(acc.estimate(40),
+            {"input_tokens": 10, "output_tokens": 1})
+
+    def test_estimate_prefers_seen_usage(self):
+        acc = _ResponsesStreamUsage()
+        acc(COMPLETED_EVENT)
+        self.assertEqual(acc.estimate(10 ** 6)["input_tokens"], 34)
