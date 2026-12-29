@@ -1140,6 +1140,14 @@ class TestMalformedBody(LLMProxyAppTestCase):
             ("part without name",
                 b'--xyz\r\nContent-Disposition: form-data\r\n\r\nx\r\n'
                 b"--xyz--\r\n", "multipart/form-data; boundary=xyz"),
+            ("control character in part name",
+                part + b"--xyz\r\nContent-Disposition: form-data; "
+                b"name*=utf-8''x%01y\r\n\r\nx\r\n--xyz--\r\n",
+                "multipart/form-data; boundary=xyz"),
+            ("newline in file name",
+                part + b'--xyz\r\nContent-Disposition: form-data; name="file";'
+                b" filename*=utf-8''a%0D%0Ab.wav\r\n\r\nabc\r\n--xyz--\r\n",
+                "multipart/form-data; boundary=xyz"),
             ("unknown transfer encoding", part + file_part
                 + b"Content-Transfer-Encoding: rot13\r\n\r\nabc\r\n--xyz--\r\n",
                 "multipart/form-data; boundary=xyz"),

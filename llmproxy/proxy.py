@@ -7,6 +7,7 @@ import hmac
 import json
 import math
 import os
+import re
 import tempfile
 import time
 import traceback
@@ -88,6 +89,10 @@ def _raised_at(e):
 FORM_FIELD_LIMIT = 64 * 1024
 FORM_FIELDS_LIMIT = 100
 
+# Control characters aiohttp (since 3.14) refuses to write into the headers of
+# a part sent to the backend. name*= and filename*= can percent-encode them.
+_CONTROL_CHARS = re.compile(r"[\x00-\x08\x0a-\x1f\x7f]")
+
 
 def _form_too_large(f_req, message, limit, size):
     return errors.json_error(f_req,
@@ -129,6 +134,8 @@ async def _read_form(f_req):
                     "To decode nested multipart you need to use custom reader")
             if field.name is None:
                 raise ValueError("Multipart field missing name.")
+            if _CONTROL_CHARS.search(field.name + (field.filename or "")):
+                raise ValueError("Control character in a multipart name.")
             field_ct = field.headers.get(aiohttp.hdrs.CONTENT_TYPE)
             if field.filename:
                 tmp = await loop.run_in_executor(None, tempfile.TemporaryFile)

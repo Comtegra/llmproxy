@@ -564,7 +564,19 @@ directions and adds the gateway around them:
 * **Timeouts and limits** — the global `timeout_read` does not bound a
   session. A client that sends no frame for `idle_timeout` seconds (per
   backend, default 300) is closed with 1000. `heartbeat` (default 30 s) is
-  the WebSocket keepalive to the backend. A disconnected client gets a short
+  the WebSocket keepalive to the backend. One WebSocket message, in either
+  direction, must be smaller than 1 MiB. A larger one is refused by its
+  announced length, before it is buffered, and ends the session: with close
+  1009 when it came from the client, with 1011 and an ERROR log when it came
+  from the backend. The largest valid client message is an
+  `input_audio_buffer.append` with 5 s of audio, 320 kB of base64 at 24 kHz.
+  Neither connection is compressed: a client that offers `permessage-deflate`
+  gets the session without it. A client that stops reading is disconnected
+  once the proxy has waited `idle_timeout` seconds to send it something, or
+  10 s after the session began to close (about 2 s when the client closed it
+  itself). That also holds for one that reads, but too slowly to take what is
+  buffered for it by then; segments are billed as after any other disconnect.
+  A disconnected client, also one whose message was refused, gets a short
   drain grace (~2 s) so the backend's last reply is still metered, then the
   backend session is closed. Sessions use their own connection pool, so they
   cannot starve the HTTP endpoints; at most `realtime_max_sessions`

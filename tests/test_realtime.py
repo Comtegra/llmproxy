@@ -1,9 +1,14 @@
 """Tests for the /v1/realtime WebSocket endpoint."""
 
 import asyncio
+import base64
+import contextlib
 import datetime
 import hashlib
 import json
+import os
+import socket
+import threading
 import time
 import unittest
 from unittest import mock
@@ -11,8 +16,9 @@ from unittest import mock
 import aiohttp
 import aiohttp.test_utils
 import aiohttp.web
+from prometheus_client import REGISTRY
 
-from llmproxy import config
+from llmproxy import config, realtime
 from llmproxy.db import get_db
 
 from . import mockbackend
@@ -165,6 +171,15 @@ class RealtimeTestCase(LLMProxyAppTestCase):
     async def error_body(self, **kwargs):
         resp = await self.client.get("/v1/realtime", **kwargs)
         return resp.status, await resp.json()
+
+    async def _revoke(self, key_id):
+        from llmproxy import auth, ctl
+        db = await get_db(self.app["config"]["db"]["uri"])
+        await db.user_update({"id": key_id}, expires=ctl.isodatetime("now")
+            - datetime.timedelta(seconds=1))
+        await db.close()
+        # What SIGHUP does (reload_config): drop the cached lookups.
+        auth.flush_cache()
 
 
 class TestRealtimeHandshake(RealtimeTestCase):
@@ -555,15 +570,6 @@ class TestRealtimeRateLimits(RealtimeTestCase):
 class TestRealtimeRevocation(RealtimeTestCase):
     """LP-03: a key revoked while a session is open ends that session."""
 
-    async def _revoke(self, key_id):
-        from llmproxy import auth, ctl
-        db = await get_db(self.app["config"]["db"]["uri"])
-        await db.user_update({"id": key_id}, expires=ctl.isodatetime("now")
-            - datetime.timedelta(seconds=1))
-        await db.close()
-        # What SIGHUP does (reload_config): drop the cached lookups.
-        auth.flush_cache()
-
     async def test_revoked_key_closes_live_session(self):
         await self.insert_key("revokeme", "revuser")
         ws = await self.client.ws_connect("/v1/realtime",
@@ -670,6 +676,402 @@ class TestRealtimeResourceLimits(RealtimeTestCase):
         self.assertIsNot(self.app["ws_client"], self.app["client"])
         self.assertIsInstance(self.app["client"].cookie_jar,
             aiohttp.DummyCookieJar)
+
+
+class RawClientTestCase(RealtimeTestCase):
+    """Clients that do what a WebSocket library would not let them."""
+
+    LIMIT = 1024 ** 2
+    COMMIT = json.dumps({"type": "input_audio_buffer.commit"}).encode()
+    SEGMENT = {"product": "myrealtime/none/transcription", "quantity": 3.7}
+
+    @staticmethod
+    def frame(first_byte, payload=b"", length=None):
+        """A client frame, or with ``length`` only the start of one. The
+        mask is zero, so the payload stays as it is."""
+        n = len(payload) if length is None else length
+        size = bytes((0x80 | n,)) if n < 126 \
+            else b"\xff" + n.to_bytes(8, "big")
+        return bytes((first_byte,)) + size + bytes(4) + payload
+
+    async def raw_session(self, key="mytoken", headers="", rcvbuf=None,
+            limit=2 ** 16):
+        sock = socket.socket()
+        if rcvbuf is not None:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, rcvbuf)
+        sock.setblocking(False)
+        await asyncio.get_running_loop().sock_connect(sock,
+            (self.client.server.host, self.client.server.port))
+        reader, writer = await asyncio.open_connection(sock=sock,
+            limit=limit)
+        self.addCleanup(writer.close)
+        writer.write(("GET /v1/realtime HTTP/1.1\r\nHost: x\r\n"
+            "Authorization: Bearer %s\r\n"
+            "Connection: Upgrade\r\nUpgrade: websocket\r\n"
+            "Sec-WebSocket-Version: 13\r\n"
+            "Sec-WebSocket-Key: %s\r\n%s\r\n" % (key,
+                base64.b64encode(os.urandom(16)).decode(), headers)).encode())
+        head = await reader.readuntil(b"\r\n\r\n")
+        self.assertIn(b" 101 ", head)
+        self.assertNotIn(b"sec-websocket-extensions", head.lower())
+        return reader, writer
+
+    @contextlib.asynccontextmanager
+    async def flood(self, writers, data):
+        """Each client sends ``data`` over and over, in a thread: on this
+        event loop it would pause together with the proxy."""
+        def send(sock):
+            with sock, contextlib.suppress(OSError):
+                sock.setblocking(True)
+                while not stop.is_set():
+                    sock.sendall(data)
+
+        stop = threading.Event()
+        threads = [threading.Thread(target=send,
+            args=(w.get_extra_info("socket").dup(),)) for w in writers]
+        for thread in threads:
+            thread.start()
+        try:
+            yield
+        finally:
+            stop.set()
+            for writer in writers:  # wake up the threads
+                writer.get_extra_info("socket").shutdown(socket.SHUT_RDWR)
+            for thread in threads:
+                await asyncio.to_thread(thread.join)
+
+
+class TestRealtimeMessageSize(RawClientTestCase):
+    """A WebSocket message of 1 MiB or more ends the session, in both
+    directions, before its payload is buffered."""
+
+    CLOSE_1009 = b"\x88\x02\x03\xf1"
+
+    async def test_largest_messages_pass_both_ways(self):
+        # The largest append the backend takes: 5 s of 24 kHz PCM16.
+        audio = base64.b64encode(bytes(range(256)) * 938)[:320000].decode()
+        append = json.dumps(
+            {"type": "input_audio_buffer.append", "audio": audio})
+        for frame in (append, append.ljust(self.LIMIT - 1)):
+            with self.subTest(size=len(frame)):
+                ws = await self.client.ws_connect("/v1/realtime",
+                    headers=self.AUTH)
+                await ws.send_str(frame)
+                echo = await asyncio.wait_for(ws.receive(), 5)
+                self.assertEqual(echo.type, aiohttp.WSMsgType.TEXT)
+                self.assertTrue(echo.data == frame)
+                self.assertTrue(
+                    self.backend.app["ws_records"][-1]["frames"] == [frame])
+                await ws.close()
+
+    async def test_client_message_is_refused_by_its_announced_length(self):
+        # Only the start of the message is sent, so the proxy cannot be
+        # waiting for (and buffering) the rest.
+        other = await self.client.ws_connect("/v1/realtime",
+            headers=self.AUTH)
+        cases = {
+            "at the limit": self.frame(0x81, b"x", self.LIMIT),
+            "huge": self.frame(0x81, b"x", 2 ** 40),
+            "binary": self.frame(0x82, b"x", 2 ** 40),
+            "huge continuation": self.frame(0x01, b"x" * 10)
+                + self.frame(0x80, b"x", 2 ** 40),
+            "many continuations": self.frame(0x01, b"x" * (self.LIMIT // 2))
+                + self.frame(0x00, b"x", self.LIMIT // 2),
+        }
+        for name, data in cases.items():
+            with self.subTest(name):
+                reader, writer = await self.raw_session()
+                writer.write(data)
+                self.assertEqual(await asyncio.wait_for(reader.read(), 5),
+                    self.CLOSE_1009)
+                self.assertEqual(
+                    self.backend.app["ws_records"][-1]["frames"], [])
+        # Another client's session goes on.
+        await other.send_str("still here")
+        self.assertEqual((await other.receive()).data, "still here")
+        await other.close()
+
+    async def test_client_sees_1009_while_still_sending(self):
+        # A client that reads only after it sent the whole message gets the
+        # close frame, not a connection reset.
+        reader, writer = await self.raw_session()
+        writer.write(self.frame(0x81, length=32 * self.LIMIT))
+        for _ in range(32):
+            writer.write(bytes(self.LIMIT))
+            await asyncio.wait_for(writer.drain(), 5)
+        self.assertEqual(await asyncio.wait_for(reader.read(), 5),
+            self.CLOSE_1009)
+
+    async def test_event_loop_runs_while_a_client_keeps_sending(self):
+        async def ticks():
+            n, end = 0, time.monotonic() + 1
+            while time.monotonic() < end:
+                await asyncio.sleep(0.001)
+                n += 1
+            return n
+
+        idle = await ticks()
+        reader, writer = await self.raw_session()
+        writer.write(self.frame(0x81, length=2 ** 40))
+        self.assertEqual(await asyncio.wait_for(reader.readexactly(4), 5),
+            self.CLOSE_1009)
+        async with self.flood([writer], bytes(4 * self.LIMIT)):
+            self.assertGreater(await ticks(), idle / 4)
+
+    async def test_no_compression_on_either_connection(self):
+        # So a message is never larger than its frames.
+        ws = await self.client.ws_connect("/v1/realtime", headers=self.AUTH,
+            compress=15)
+        self.assertFalse(ws.compress)
+        await ws.send_str("x" * (self.LIMIT - 1))
+        echo = await asyncio.wait_for(ws.receive(), 5)
+        self.assertEqual(len(echo.data), self.LIMIT - 1)
+        await ws.close()
+        self.assertNotIn("Sec-WebSocket-Extensions",
+            self.backend.app["ws_records"][-1]["headers"])
+        # What browsers offer. A client that compresses anyway breaks the
+        # protocol (close 1002).
+        reader, writer = await self.raw_session(headers=
+            "Sec-WebSocket-Extensions: permessage-deflate; "
+            "client_max_window_bits\r\n")
+        writer.write(self.frame(0xc1, b"x"))
+        self.assertEqual(await asyncio.wait_for(reader.read(), 5),
+            b"\x88\x02\x03\xea")
+
+    async def test_segment_in_flight_is_billed_after_refused_message(self):
+        reader, writer = await self.raw_session()
+        writer.write(self.frame(0x81, self.COMMIT)
+            + self.frame(0x81, b"x", 2 ** 40))
+        self.assertTrue((await asyncio.wait_for(reader.read(), 5))
+            .endswith(self.CLOSE_1009))
+        self.assertListEqual(await self.get_events(expect=1), [self.SEGMENT])
+
+    async def test_late_segment_is_billed_after_refused_message(self):
+        # The client is gone at once, so nothing but the drain grace waits
+        # for the segment the backend is still transcribing.
+        self.backend.app["ws_control"]["completed_delay"] = 0.5
+        reader, writer = await self.raw_session()
+        writer.write(self.frame(0x81, self.COMMIT)
+            + self.frame(0x81, b"x", 2 ** 40))
+        await writer.drain()
+        writer.close()
+        self.assertListEqual(await self.get_events(expect=1), [self.SEGMENT])
+
+    async def test_client_that_never_stops_sending_is_dropped(self):
+        # Always a byte within DROP_INPUT_SILENCE: only the overall timeout
+        # ends the session and frees its slot.
+        with mock.patch.object(realtime, "DROP_INPUT_TIMEOUT", 0.5):
+            reader, writer = await self.raw_session()
+            writer.write(self.frame(0x81, b"x", 2 ** 40))
+            deadline = time.monotonic() + 5
+            while self.app["realtime_sessions"]:
+                self.assertLess(time.monotonic(), deadline)
+                writer.write(b"x")
+                await asyncio.sleep(0.05)
+
+    async def test_backend_message_is_refused_by_its_announced_length(self):
+        for size in (self.LIMIT, 2 ** 40):
+            with self.subTest(size=size):
+                self.backend.app["ws_control"]["announce_bytes"] = size
+                ws = await self.client.ws_connect("/v1/realtime",
+                    headers=self.AUTH)
+                await ws.send_str(self.COMMIT.decode())
+                evt = json.loads((await ws.receive()).data)
+                self.assertEqual(evt["usage"]["seconds"], 3.7)
+                # The backend's fault, so 1011 and not 1009.
+                msg = await asyncio.wait_for(ws.receive(), 5)
+                self.assertEqual((msg.type, msg.data),
+                    (aiohttp.WSMsgType.CLOSE, 1011))
+                await ws.close()
+                self.assertEqual(
+                    self.backend.app["ws_records"][-1]["close_code"], 1009)
+        # What came before the refused message is billed, once.
+        self.assertListEqual(await self.get_events(expect=2),
+            2 * [self.SEGMENT])
+
+
+class TestRealtimeFlood(RawClientTestCase):
+    """Many small, allowed messages must not keep the event loop from other
+    requests."""
+
+    async def test_http_is_answered_while_clients_flood(self):
+        # Takes about 0.1 s, but far more than the limit if a pump forwards
+        # all queued messages before it yields.
+        self.backend.app["ws_control"]["echo"] = False
+        writers = [(await self.raw_session())[1] for _ in range(10)]
+        async with self.flood(writers,
+                self.frame(0x81, b"{}".ljust(200)) * 1000):
+            await asyncio.sleep(0.5)
+            start = time.monotonic()
+            async with self.client.post("/v1/chat/completions",
+                    headers=self.AUTH, json={"model": "mymodel",
+                        "messages": [{"role": "user", "content": "hi"}]}
+                    ) as res:
+                self.assertEqual(res.status, 200)
+            self.assertLess(time.monotonic() - start, 5)
+
+    async def test_event_loop_runs_between_backend_messages(self):
+        async def read():
+            async for msg in ws:
+                received.append(msg.data)
+
+        total, received = 2000, []
+        self.backend.app["ws_control"].update(echo=False,
+            raw=b"\x81\x02{}" * total)
+        ws = await self.client.ws_connect("/v1/realtime", headers=self.AUTH)
+        reader = asyncio.create_task(read())
+        await ws.send_str("{}")
+        seen = most = 0
+        async with asyncio.timeout(30):
+            while seen < total:
+                await asyncio.sleep(0)  # one turn of the event loop
+                most = max(most, len(received) - seen)
+                seen = len(received)
+        await ws.close()
+        await reader
+        self.assertLess(most, total / 10)
+
+    async def test_event_loop_runs_between_pings(self):
+        # receive() answers pings itself, so they never reach the pump.
+        total = 2000
+        reader, writer = await self.raw_session()
+        writer.write(self.frame(0x89) * total)
+        answers = asyncio.create_task(reader.readexactly(2 * total))
+        turns = 0
+        async with asyncio.timeout(30):
+            while not answers.done():
+                await asyncio.sleep(0)  # one turn of the event loop
+                turns += 1
+        self.assertEqual(answers.result(), b"\x8a\x00" * total)
+        self.assertGreater(turns, total / 10)
+        writer.close()
+
+
+class TestRealtimeUnreadClient(RawClientTestCase):
+    """A client that stopped reading, but stays connected. Once the socket
+    buffers are full, the proxy waits for it. The session must still end,
+    free its slot and its connection, and bill what the backend transcribed."""
+
+    async def asyncSetUp(self):
+        await super().asyncSetUp()
+        self.backend.app["ws_control"].update(echo=False,
+            flood_bytes=2 * self.LIMIT)
+
+    def connections(self):
+        return [c.transport for c in
+            self.client.server.runner.server.connections if c.transport]
+
+    async def unread_session(self, first=None, **kwargs):
+        """A session in which the proxy holds data the client does not take.
+        By default it is what the backend sends before the segment."""
+        reader, writer = await self.raw_session(rcvbuf=4096, limit=2 ** 10,
+            **kwargs)
+        transport, = (t for t in self.connections() if
+            t.get_extra_info("peername") == writer.get_extra_info("sockname"))
+        transport.get_extra_info("socket").setsockopt(
+            socket.SOL_SOCKET, socket.SO_SNDBUF, 4096)
+        writer.write(first or self.frame(0x81, self.COMMIT))
+        async with asyncio.timeout(5):
+            while not transport.get_write_buffer_size():
+                await asyncio.sleep(0.01)
+        return reader, writer
+
+    async def assert_released(self, segments):
+        async with asyncio.timeout(8):
+            while self.app["realtime_sessions"] or self.connections():
+                await asyncio.sleep(0.05)
+        self.assertEqual(self.app["realtime_sessions_per_key"], {})
+        self.assertListEqual(await self.get_events(expect=segments),
+            segments * [self.SEGMENT])
+
+    async def test_idle_timeout_ends_the_session(self):
+        self.app["config"]["backends"]["myrealtime"]["idle_timeout"] = 1
+        await self.unread_session()
+        # The backend does not read either while it cannot send, so both
+        # directions are stuck.
+        _, writer = await self.unread_session()
+        writer.write(self.frame(0x81, b"x" * (self.LIMIT // 2)) * 40)
+        # The proxy waits to answer a ping.
+        await self.unread_session(self.frame(0x89, b"x" * 125) * 5000)
+        await self.assert_released(segments=2)
+
+    async def test_close_timeout_ends_the_session(self):
+        for size in (2 * self.LIMIT, 2 ** 16):
+            # The small one fits the proxy's buffer: only the connection is
+            # left waiting for the client.
+            with self.subTest(size=size), \
+                    mock.patch.object(realtime, "CLOSE_TIMEOUT", 1):
+                self.backend.app["ws_control"]["flood_bytes"] = size
+                before = len(await self.get_events())
+                _, writer = await self.unread_session()
+                writer.write(self.frame(0x81, b"x", 2 ** 40))
+                await self.assert_released(segments=before + 1)
+
+    async def test_client_that_only_sends_close_is_not_waited_for(self):
+        # The drain grace, not CLOSE_TIMEOUT: this client is done.
+        _, writer = await self.unread_session()
+        writer.write(self.frame(0x88, b"\x03\xe8"))
+        await self.assert_released(segments=1)
+
+    async def test_revoked_key_ends_the_session(self):
+        def requests():
+            return REGISTRY.get_sample_value("llmproxy_requests_total",
+                {"method": "GET", "path": "/v1/realtime",
+                    "status": "101"}) or 0
+
+        await self.insert_key("revokeme", "revuser")
+        before = requests()
+        with mock.patch.object(realtime, "CLOSE_TIMEOUT", 1):
+            await self.unread_session(key="revokeme")
+            await self._revoke("revuser")
+            async with asyncio.timeout(5):
+                while self.app["realtime_sessions"]:
+                    await asyncio.sleep(0.01)
+            # No pump is left behind, though the client is still connected.
+            self.assertEqual([t for t in asyncio.all_tasks()
+                if t.get_coro().__qualname__ in
+                    ("_forward_up", "_forward_down", "_watch_key")], [])
+            # Nothing is billed to the key any more.
+            await self.assert_released(segments=0)
+        self.assertEqual(requests(), before + 1)
+
+    async def test_dropped_connection_is_reset(self):
+        # Not closed: the kernel would keep what is in its send buffer, and
+        # the connection, until the client reads.
+        self.app["config"]["backends"]["myrealtime"]["idle_timeout"] = 1
+        reader, _ = await self.unread_session()
+        await self.assert_released(segments=1)
+        with self.assertRaises(ConnectionResetError):
+            await asyncio.wait_for(reader.read(), 5)
+
+    async def test_no_pump_is_left_when_closing_fails(self):
+        await self.insert_key("revokeme", "revuser")
+        with mock.patch.object(realtime._ClientWebSocket, "close",
+                side_effect=RuntimeError("synthetic")):
+            await self.unread_session(key="revokeme")
+            await self._revoke("revuser")
+            async with asyncio.timeout(5):
+                while self.app["realtime_sessions"]:
+                    await asyncio.sleep(0.01)
+            await asyncio.sleep(0.1)
+            self.assertEqual([t for t in asyncio.all_tasks()
+                if t.get_coro().__qualname__ in
+                    ("_forward_up", "_forward_down", "_watch_key")], [])
+        for transport in self.connections():
+            transport.abort()
+
+    async def test_client_that_reads_late_gets_everything(self):
+        self.app["config"]["backends"]["myrealtime"]["idle_timeout"] = 5
+        reader, writer = await self.unread_session()
+        await asyncio.sleep(1)
+        data = b""
+        async with asyncio.timeout(5):
+            while b'"seconds": 3.7' not in data[-200:]:
+                data += await reader.read(2 ** 16)
+        self.assertGreater(len(data), 2 * self.LIMIT)
+        writer.write(self.frame(0x88, b"\x03\xe8"))
+        self.assertEqual(await asyncio.wait_for(reader.read(), 5),
+            b"\x88\x02\x03\xe8")
 
 
 class TestRealtimeLimitConfig(unittest.TestCase):

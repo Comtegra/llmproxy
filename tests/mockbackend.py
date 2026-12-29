@@ -451,11 +451,18 @@ async def ws_realtime(req):
       * max_sessions -- close 1013 (the backend's session limit)
       * close_code -- end the session with that code after the first frame
       * usage_seconds (default 3.7) -- the completed event's usage.seconds
+      * completed_delay -- seconds before the completed event is sent
+      * flood_bytes -- before the completed event, send that much in text
+        messages of 64 KiB
       * echo (default True) -- non-commit frames are echoed back
+      * announce_bytes -- answer the first frame, then send only the header
+        of a text frame with that payload length
+      * raw -- after each frame, write these bytes to the socket
 
     Each session appends {"headers", "model", "frames"} to app["ws_records"]
     so tests can prove what the proxy forwarded: the Authorization header
     (the backend token, never the client's key), the ?model= param and frames.
+    "close_code" is added when the proxy closes the session.
     """
     control = req.app["ws_control"]
     record = {"headers": dict(req.headers), "model": req.query.get("model"),
@@ -488,6 +495,9 @@ async def ws_realtime(req):
         except ValueError:
             evt = {}  # garbage in, garbage out: the pipe stays transparent
         if evt.get("type") == "input_audio_buffer.commit":
+            await asyncio.sleep(control.get("completed_delay", 0))
+            for _ in range(control.get("flood_bytes", 0) // 65536):
+                await ws.send_str('"%s"' % ("x" * 65534))
             await ws.send_str(json.dumps({
                 "type": "conversation.item.input_audio_transcription.completed",
                 "item_id": "seg_1", "content_index": 0,
@@ -499,6 +509,11 @@ async def ws_realtime(req):
         if close_code is not None:
             await ws.close(code=close_code)
             return ws
+        if (n := control.get("announce_bytes")) is not None:
+            req.transport.write(b"\x81\x7f" + n.to_bytes(8, "big"))
+        if (raw := control.get("raw")) is not None:
+            req.transport.write(raw)
+    record["close_code"] = ws.close_code
     return ws
 
 
