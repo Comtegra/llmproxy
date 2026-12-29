@@ -106,6 +106,7 @@ def _select_backend(req):
             "The model %r has type %r and is not supported on %s." %
                 (b_name, b_cfg["type"], req.rel_url.path),
             "model_not_supported")
+    req["metric_model"] = b_name
     return b_name, b_cfg
 
 

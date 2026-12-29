@@ -9,6 +9,25 @@
     "to": "now"
   },
   "refresh": "15s",
+  "templating": {
+    "list": [
+      {
+        "name": "model",
+        "label": "Model",
+        "type": "query",
+        "datasource": {"type": "prometheus", "uid": "prometheus"},
+        "definition": "label_values(llmproxy_backend_requests_total, model)",
+        "query": "label_values(llmproxy_backend_requests_total, model)",
+        "refresh": 1,
+        "sort": 1,
+        "includeAll": true,
+        "multi": true,
+        "allValue": ".*",
+        "current": {"selected": true, "text": ["All"], "value": ["$__all"]},
+        "options": []
+      }
+    ]
+  },
   "panels": [
     {
       "id": 1,
@@ -18,11 +37,11 @@
       "datasource": {"type": "prometheus", "uid": "prometheus"},
       "targets": [
         {
-          "expr": "sum(rate(llmproxy_requests_total[1m]))",
+          "expr": "sum(rate(llmproxy_requests_total{model=~\"$model\"}[1m]))",
           "legendFormat": "total"
         },
         {
-          "expr": "sum by (path) (rate(llmproxy_requests_total[1m]))",
+          "expr": "sum by (path) (rate(llmproxy_requests_total{model=~\"$model\"}[1m]))",
           "legendFormat": "{{path}}"
         }
       ],
@@ -41,11 +60,11 @@
       "datasource": {"type": "prometheus", "uid": "prometheus"},
       "targets": [
         {
-          "expr": "sum(rate(llmproxy_requests_total{status=~\"5..\"}[1m])) / sum(rate(llmproxy_requests_total[1m])) * 100",
+          "expr": "sum(rate(llmproxy_requests_total{model=~\"$model\",status=~\"5..\"}[1m])) / sum(rate(llmproxy_requests_total{model=~\"$model\"}[1m])) * 100",
           "legendFormat": "5xx error rate"
         },
         {
-          "expr": "sum(rate(llmproxy_requests_total{status=~\"4..\"}[1m])) / sum(rate(llmproxy_requests_total[1m])) * 100",
+          "expr": "sum(rate(llmproxy_requests_total{model=~\"$model\",status=~\"4..\"}[1m])) / sum(rate(llmproxy_requests_total{model=~\"$model\"}[1m])) * 100",
           "legendFormat": "4xx error rate"
         }
       ],
@@ -64,7 +83,7 @@
       "datasource": {"type": "prometheus", "uid": "prometheus"},
       "targets": [
         {
-          "expr": "sum by (status) (rate(llmproxy_requests_total[1m]))",
+          "expr": "sum by (status) (rate(llmproxy_requests_total{model=~\"$model\"}[1m]))",
           "legendFormat": "{{status}}"
         }
       ],
@@ -83,7 +102,7 @@
       "datasource": {"type": "prometheus", "uid": "prometheus"},
       "targets": [
         {
-          "expr": "llmproxy_active_requests",
+          "expr": "sum(llmproxy_user_active_requests{model=~\"$model\"})",
           "legendFormat": "active"
         }
       ],
@@ -101,15 +120,15 @@
       "datasource": {"type": "prometheus", "uid": "prometheus"},
       "targets": [
         {
-          "expr": "histogram_quantile(0.50, sum by (le) (rate(llmproxy_request_duration_seconds_bucket[5m])))",
+          "expr": "histogram_quantile(0.50, sum by (le) (rate(llmproxy_request_duration_seconds_bucket{model=~\"$model\"}[5m])))",
           "legendFormat": "p50"
         },
         {
-          "expr": "histogram_quantile(0.95, sum by (le) (rate(llmproxy_request_duration_seconds_bucket[5m])))",
+          "expr": "histogram_quantile(0.95, sum by (le) (rate(llmproxy_request_duration_seconds_bucket{model=~\"$model\"}[5m])))",
           "legendFormat": "p95"
         },
         {
-          "expr": "histogram_quantile(0.99, sum by (le) (rate(llmproxy_request_duration_seconds_bucket[5m])))",
+          "expr": "histogram_quantile(0.99, sum by (le) (rate(llmproxy_request_duration_seconds_bucket{model=~\"$model\"}[5m])))",
           "legendFormat": "p99"
         }
       ],
@@ -128,7 +147,7 @@
       "datasource": {"type": "prometheus", "uid": "prometheus"},
       "targets": [
         {
-          "expr": "histogram_quantile(0.95, sum by (model, le) (rate(llmproxy_backend_duration_seconds_bucket[5m])))",
+          "expr": "histogram_quantile(0.95, sum by (model, le) (rate(llmproxy_backend_duration_seconds_bucket{model=~\"$model\"}[5m])))",
           "legendFormat": "{{model}}"
         }
       ],
@@ -147,7 +166,7 @@
       "datasource": {"type": "prometheus", "uid": "prometheus"},
       "targets": [
         {
-          "expr": "sum by (model, error_type) (rate(llmproxy_backend_errors_total[1m]))",
+          "expr": "sum by (model, error_type) (rate(llmproxy_backend_errors_total{model=~\"$model\"}[1m]))",
           "legendFormat": "{{model}} — {{error_type}}"
         }
       ],
@@ -166,7 +185,7 @@
       "datasource": {"type": "prometheus", "uid": "prometheus"},
       "targets": [
         {
-          "expr": "sum by (model, type) (rate(llmproxy_tokens_total[1m]))",
+          "expr": "sum by (model, type) (rate(llmproxy_tokens_total{model=~\"$model\"}[1m]))",
           "legendFormat": "{{model}} — {{type}}"
         }
       ],
@@ -229,7 +248,7 @@
       "datasource": {"type": "prometheus", "uid": "prometheus"},
       "targets": [
         {
-          "expr": "sum by (model) (rate(llmproxy_backend_requests_total[1m]))",
+          "expr": "sum by (model) (rate(llmproxy_backend_requests_total{model=~\"$model\"}[1m]))",
           "legendFormat": "{{model}}"
         }
       ],
@@ -248,7 +267,7 @@
       "datasource": {"type": "prometheus", "uid": "prometheus"},
       "targets": [
         {
-          "expr": "sum by (user, model) (llmproxy_user_active_requests) > 0",
+          "expr": "sum by (user, model) (llmproxy_user_active_requests{model=~\"$model\"}) > 0",
           "format": "table",
           "instant": true,
           "legendFormat": "{{user}} — {{model}}"
@@ -281,13 +300,13 @@
     },
     {
       "id": 13,
-      "title": "User × Model Activity (requests, last 15m)",
+      "title": "User × Model Activity (requests, selected time range)",
       "type": "table",
       "gridPos": {"h": 8, "w": 24, "x": 0, "y": 40},
       "datasource": {"type": "prometheus", "uid": "prometheus"},
       "targets": [
         {
-          "expr": "sum by (user, model) (increase(llmproxy_user_requests_total[15m])) > 0",
+          "expr": "sum by (user, model) (increase(llmproxy_user_requests_total{model=~\"$model\"}[$__range])) > 0",
           "format": "table",
           "instant": true,
           "legendFormat": "{{user}} — {{model}}"
@@ -308,7 +327,7 @@
       "datasource": {"type": "prometheus", "uid": "prometheus"},
       "targets": [
         {
-          "expr": "sum by (model) (rate(llmproxy_truncation_total[5m])) / sum by (model) (rate(llmproxy_budget_source_total[5m]))",
+          "expr": "sum by (model) (rate(llmproxy_truncation_total{model=~\"$model\"}[5m])) / sum by (model) (rate(llmproxy_budget_source_total{model=~\"$model\"}[5m]))",
           "legendFormat": "{{model}}"
         }
       ],
@@ -323,7 +342,7 @@
       "datasource": {"type": "prometheus", "uid": "prometheus"},
       "targets": [
         {
-          "expr": "sum by (model, availability) (rate(llmproxy_reasoning_details_total[5m])) / on (model) group_left sum by (model) (rate(llmproxy_reasoning_details_total[5m]))",
+          "expr": "sum by (model, availability) (rate(llmproxy_reasoning_details_total{model=~\"$model\"}[5m])) / on (model) group_left sum by (model) (rate(llmproxy_reasoning_details_total{model=~\"$model\"}[5m]))",
           "legendFormat": "{{model}} — {{availability}}"
         }
       ],

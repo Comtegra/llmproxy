@@ -3,11 +3,13 @@
 Exposes a ``/metrics`` endpoint (via app.py) suitable for scraping by
 Prometheus.  The following metric families are provided:
 
-  llmproxy_requests_total{method, path, status}
-      Counter — total HTTP requests received by the proxy.
+  llmproxy_requests_total{method, path, status, model}
+      Counter — total HTTP requests received by the proxy. ``model`` is the
+      resolved backend name, or ``unknown`` when no backend was selected
+      (auth failures, unmatched routes, non-model endpoints).
 
-  llmproxy_request_duration_seconds{method, path, status}
-      Histogram — end-to-end request latency in seconds.
+  llmproxy_request_duration_seconds{method, path, status, model}
+      Histogram — end-to-end request latency in seconds (same ``model`` label).
 
   llmproxy_active_requests
       Gauge — number of in-flight requests.
@@ -71,14 +73,14 @@ DECISION_BRANCHES_TOTAL = prometheus_client.Counter(
 REQUESTS_TOTAL = prometheus_client.Counter(
     "llmproxy_requests_total",
     "Total number of HTTP requests received by the proxy.",
-    labelnames=("method", "path", "status"),
+    labelnames=("method", "path", "status", "model"),
     registry=_REGISTRY,
 )
 
 REQUEST_DURATION_SECONDS = prometheus_client.Histogram(
     "llmproxy_request_duration_seconds",
     "End-to-end HTTP request duration in seconds.",
-    labelnames=("method", "path", "status"),
+    labelnames=("method", "path", "status", "model"),
     buckets=(0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5,
              10, 30, 60, 120),
     registry=_REGISTRY,
@@ -332,7 +334,10 @@ async def metrics_middleware(req, handler):
         # The method is client-supplied: an arbitrary token would mint a new
         # series per request, before auth (cardinality DoS on Prometheus).
         method = req.method if req.method in HTTP_METHODS else "OTHER"
-        labels = (method, path, str(status))
+        # Handlers set req["metric_model"] once a backend is selected; auth
+        # failures and non-model routes stay "unknown" (bounded cardinality).
+        model = req.get("metric_model") or "unknown"
+        labels = (method, path, str(status), model)
         REQUESTS_TOTAL.labels(*labels).inc()
         REQUEST_DURATION_SECONDS.labels(*labels).observe(duration)
 

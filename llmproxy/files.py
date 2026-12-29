@@ -741,6 +741,7 @@ async def conversion(f_req):
                 parsed):
         raise _not_found(f_req)
 
+    f_req["metric_model"] = b_name
     _check_redelivery(f_req, b_name, parsed)
     with poll_slot(f_req, user, b_name):
         return await _poll(f_req, user, job_id, parsed, b_name, b_cfg)

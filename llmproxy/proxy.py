@@ -271,11 +271,11 @@ async def request(f_req, body_transform=None, user=None, path=None, *,
 
     allowed_types = (backend_type,) if isinstance(backend_type, str) else backend_type
     if b_cfg["type"] not in allowed_types:
-        raise _model_error(f_req,
-            "The model %r has type %r and is not supported on %s." %
+        raise _model_error(f_req, "The model %r has type %r and is not supported on %s." %
                 (b_name, b_cfg["type"], f_req.rel_url.path),
             "model_not_supported")
 
+    f_req["metric_model"] = b_name
     app.logger.debug("Frontend request: request_id=%s path=%s model=%s",
         f_req["request_id"], f_req.rel_url.path, b_name)
 

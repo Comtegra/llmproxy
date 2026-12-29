@@ -737,7 +737,7 @@ class TestBackgroundConversion(ConversionTestCase):
     async def test_poll_metrics_use_route_template(self):
         job_id = await self.queued(_polls="1")
         counter = metrics.REQUESTS_TOTAL.labels("GET",
-            "/v1/files/convert/{id}", "200")
+            "/v1/files/convert/{id}", "200", "mymarker")
         before = counter._value.get()
 
         await self.poll(job_id)

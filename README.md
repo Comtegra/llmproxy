@@ -692,11 +692,11 @@ from deploy to Grafana is:
    - Grafana → Dashboards → New → Import → Upload JSON file
    - Select [grafana/dashboard.json](grafana/dashboard.json)
    - Choose your Prometheus datasource
-   - The dashboard has 13 panels: request rate, error rate, status codes,
+   - The dashboard has 15 panels: request rate, error rate, status codes,
      active requests, latency percentiles, backend latency/errors, token
      usage, plus per-user visibility — connected right now (user × model,
      in-flight), request rate by user, and user × model activity over the
-     last 15 minutes
+     selected time range. A `Model` variable filters every panel.
 
 ### Prometheus scrape config (standalone, non-Operator)
 

@@ -1518,10 +1518,11 @@ class TestMetrics(LLMProxyAppTestCase):
             'method="POST"' in line
             and 'path="/v1/chat/completions"' in line
             and 'status="200"' in line
+            and 'model="mymodel"' in line
             for line in parsed["llmproxy_requests_total"]
         )
         self.assertTrue(found,
-            "llmproxy_requests_total missing POST /v1/chat/completions 200")
+            "llmproxy_requests_total missing POST /v1/chat/completions 200 model=mymodel")
 
     async def test_metrics_contain_error_counter_on_401(self):
         """A 401 request is counted with status=401."""
@@ -1537,10 +1538,10 @@ class TestMetrics(LLMProxyAppTestCase):
         parsed = _parse_metrics(text)
         self.assertIn("llmproxy_requests_total", parsed)
         found = any(
-            'status="401"' in line
+            'status="401"' in line and 'model="unknown"' in line
             for line in parsed["llmproxy_requests_total"]
         )
-        self.assertTrue(found, "llmproxy_requests_total missing status=401")
+        self.assertTrue(found, "llmproxy_requests_total missing status=401 model=unknown")
 
     async def test_metrics_contain_backend_counter(self):
         """Backend metrics are exposed after a successful request."""
