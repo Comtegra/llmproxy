@@ -422,11 +422,17 @@ async def check_response(app, b_name, b_res, expected_status=200,
     422 instead.
 
     The body is never logged: backends quote the prompt in their errors.
+
+    Above ``max_bytes`` it raises ValueError; without it the body has the
+    same cap as a good reply (``read_capped``).
     """
     if b_res.status == expected_status:
         return
 
-    body = await read_limited(b_res, max_bytes) if max_bytes is not None else await b_res.read()
+    if max_bytes is not None:
+        body = await read_limited(b_res, max_bytes)
+    else:
+        body = await read_capped(app, b_name, b_res, request_id)
 
     app.logger.error(
         'Backend "%s" unexpected status: request_id=%s status=%d '
@@ -526,14 +532,18 @@ async def read_body(f_req, b_name, b_res, limit=None):
     client could make it grow with the prompt (prompt_logprobs, echo,
     top_logprobs, many embedding inputs) until the worker runs out of
     memory (audit run-2). Above the cap: 502, logged."""
-    app = f_req.app
+    return await read_capped(f_req.app, b_name, b_res, f_req["request_id"],
+        limit)
+
+
+async def read_capped(app, b_name, b_res, request_id, limit=None):
     if limit is None:
         limit = app["config"].get("max_response_body", RESPONSE_BODY_LIMIT)
     try:
         return await read_limited(b_res, limit)
     except ValueError as e:
         app.logger.error("Backend %s reply exceeds %d bytes, not forwarded: "
-            "request_id=%s", b_name, limit, f_req["request_id"])
+            "request_id=%s", b_name, limit, request_id)
         raise aiohttp.web.HTTPBadGateway(
             text="Backend response too large") from e
 

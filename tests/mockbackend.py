@@ -135,6 +135,12 @@ async def embeddings(req):
     if b["model"] != "mymodel":
         raise aiohttp.web_exceptions.HTTPBadRequest(body="bad model")
 
+    if b.get("_trigger_error") == 400:
+        return aiohttp.web.json_response(
+            {"error": {"message": "Input too long",
+                "type": "invalid_request_error"}},
+            status=400)
+
     return aiohttp.web.json_response({
         "object": "list",
         "data": [{"object": "embedding", "index": 0,

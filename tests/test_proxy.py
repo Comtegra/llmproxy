@@ -1831,6 +1831,41 @@ class TestResponseBodyCap(LLMProxyAppTestCase):
                     self.assertEqual(res.status, 502)
         self.assertListEqual(await self.get_events(), [])
 
+    async def test_oversized_error_replies_are_502(self):
+        # An error reply is buffered too, on every route.
+        self.app["config"]["max_response_body"] = 16
+        chat = {"model": "mymodel",
+            "messages": [{"role": "user", "content": "hi"}]}
+        for name, path, body in (
+                ("embeddings 400", "/v1/embeddings",
+                    {"model": "myembedding", "input": "x",
+                        "_trigger_error": 400}),
+                ("chat 400", "/v1/chat/completions",
+                    chat | {"_trigger_error": 400}),
+                ("chat 500", "/v1/chat/completions",
+                    chat | {"_trigger_error": "context500"})):
+            with self.subTest(name), self.assertLogs(self.app.logger,
+                    "ERROR") as logs:
+                async with self.client.post(path, json=body,
+                        headers=self.AUTH) as res:
+                    self.assertEqual(res.status, 502)
+                    self.assertEqual(await res.text(),
+                        "Backend response too large")
+                log = "\n".join(logs.output)
+                self.assertIn("exceeds 16 bytes", log)
+                # The backend quotes the client's input in its errors.
+                self.assertNotIn("too long", log)
+                self.assertNotIn("context length", log)
+        self.assertListEqual(await self.get_events(), [])
+
+    async def test_default_cap_forwards_normal_errors(self):
+        async with self.client.post("/v1/embeddings", headers=self.AUTH,
+                json={"model": "myembedding", "input": "x",
+                    "_trigger_error": 400}) as res:
+            self.assertEqual(res.status, 400)
+            self.assertEqual((await res.json())["error"]["message"],
+                "Input too long")
+
     async def test_default_cap_allows_normal_replies(self):
         async with self.client.post("/v1/chat/completions", headers=self.AUTH,
                 json={"model": "mymodel",
